@@ -686,9 +686,14 @@ func (s *httpUpstreamService) getClientEntryWithTLSHeaderTimeout(proxyURL string
 	settings := s.resolvePoolSettings(isolation, accountConcurrency)
 	settings = s.applyProfilePoolSettings(settings, upstreamProfile)
 	settings, headerTimeoutKey := applyResponseHeaderTimeoutOverride(settings, headerTimeout)
-	// TLS 指纹客户端使用独立的缓存键，加 "tls:" 前缀
-	cacheKey := "tls:" + buildCacheKey(isolation, proxyKey, accountID, upstreamProtocolModeDefault) + headerTimeoutKey
-	poolKey := buildPoolKey(settings, upstreamProtocolModeDefault) + ":tls"
+	// TLS 指纹客户端使用独立的缓存键：前缀区分普通客户端，profile 身份区分不同
+	// 指纹（Node 与 rustls 的 transport 类型都不同，不能互相复用）。
+	profileKey := ""
+	if profile != nil {
+		profileKey = profile.Name + "|" + strings.Join(profile.ALPNProtocols, ",") + "\x00"
+	}
+	cacheKey := "tls:" + profileKey + buildCacheKey(isolation, proxyKey, accountID, upstreamProtocolModeDefault) + headerTimeoutKey
+	poolKey := buildPoolKey(settings, upstreamProtocolModeDefault) + ":tls:" + profileKey
 
 	now := time.Now()
 	nowUnix := now.UnixNano()
