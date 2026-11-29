@@ -991,7 +991,7 @@ func TestResolveCodexFingerprintIDs_MockMode(t *testing.T) {
 func TestApplyCodexFingerprintHeaders_MockMode(t *testing.T) {
 	account := newTestOAuthAccount(1, map[string]any{codexFingerprintModeExtraKey: "subagent"})
 	h := http.Header{}
-	h.Set("x-codex-turn-metadata", `{"installation_id":"x","session_id":"x","thread_id":"x","turn_id":"x","window_id":"x:0","sandbox":"seatbelt"}`)
+	h.Set("x-codex-turn-metadata", `{"installation_id":"x","session_id":"x","thread_id":"x","turn_id":"x","window_id":"x:0","sandbox":"seatbelt","parent_thread_id":"stale","subagent_kind":"thread_spawn"}`)
 	// 上游可能残留上一账号的子代理头，必须被清掉。
 	h.Set(openAICodexSubagentHeader, openAICodexSubagentThreadSpawnValue)
 	h.Set(openAICodexParentThreadIDHeader, "other-parent")
@@ -1013,6 +1013,8 @@ func TestApplyCodexFingerprintHeaders_MockMode(t *testing.T) {
 	assert.NotContains(t, metadata, `"subagent_kind"`)
 	assert.NotContains(t, metadata, `"parent_thread_id"`)
 	assert.Contains(t, metadata, `"sandbox_mode":"workspace-write"`)
+	assert.NotContains(t, metadata, `"parent_thread_id"`)
+	assert.NotContains(t, metadata, `"subagent_kind"`)
 
 	// sandbox 是平台字段，按账号设备 OS 覆盖，客户端在别 OS 上带来的值不留。
 	profile, ok := resolveCodexDeviceProfile(account)
@@ -1054,6 +1056,7 @@ func TestApplyCodexFingerprintClientMetadata_MockMode(t *testing.T) {
 	embedded := metadata["x-codex-turn-metadata"].(string)
 	assert.Contains(t, embedded, `"thread_source":"user"`)
 	assert.NotContains(t, embedded, `"subagent_kind"`)
+	assert.NotContains(t, embedded, `"parent_thread_id"`)
 }
 
 // 没有 session 头的 SDK 请求必须按内容分流到不同会话，否则无会话数配置时全部

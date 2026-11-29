@@ -722,6 +722,9 @@ func applyCodexFingerprintHeaders(h http.Header, ids *codexFingerprintIDs) {
 		fields["request_kind"] = openAICodexRequestKindTurn
 	}
 	rewriteCodexTurnMetadataFields(h, fields)
+	if ids.mode == codexFingerprintMock {
+		deleteCodexTurnMetadataFields(h, "parent_thread_id", "subagent_kind", "parent_turn_id", "root_turn_id")
+	}
 }
 
 // rewriteCodexTurnMetadataFields 解析 x-codex-turn-metadata 头中的 JSON，
@@ -744,6 +747,28 @@ func rewriteCodexTurnMetadataFields(h http.Header, fields map[string]any) {
 		return
 	}
 	h.Set("x-codex-turn-metadata", string(rebuilt))
+}
+
+// deleteCodexTurnMetadataFields 从 x-codex-turn-metadata 里删除指定键，
+// 用于 mock 模式清掉客户端可能带来的子代理字段。非法值原样保留。
+func deleteCodexTurnMetadataFields(h http.Header, keys ...string) {
+	if h == nil {
+		return
+	}
+	raw := strings.TrimSpace(h.Get("x-codex-turn-metadata"))
+	if raw == "" {
+		return
+	}
+	var metadata map[string]any
+	if err := json.Unmarshal([]byte(raw), &metadata); err != nil || metadata == nil {
+		return
+	}
+	for _, key := range keys {
+		delete(metadata, key)
+	}
+	if rebuilt, err := marshalCodexTurnMetadata(metadata); err == nil {
+		h.Set("x-codex-turn-metadata", string(rebuilt))
+	}
 }
 
 // applyCodexFingerprintClientMetadata 按预计算的收敛 ID 改写请求体中的 client_metadata。
@@ -815,6 +840,8 @@ func applyCodexFingerprintToClientMetadataMap(existing map[string]any, ids *code
 		// 都只声明该会话的普通 root 线程，不带子代理字段。
 		delete(existing, openAICodexSubagentHeader)
 		delete(existing, openAICodexParentThreadIDHeader)
+		delete(existing, "parent_turn_id")
+		delete(existing, "root_turn_id")
 		if ids.threadSource != "" {
 			fields["thread_source"] = ids.threadSource
 		}
@@ -828,6 +855,9 @@ func applyCodexFingerprintToClientMetadataMap(existing map[string]any, ids *code
 		}
 	}
 	rewriteClientMetadataEmbeddedTurnMetadata(existing, fields)
+	if ids.mode == codexFingerprintMock {
+		deleteClientMetadataTurnFields(existing, "parent_thread_id", "subagent_kind", "parent_turn_id", "root_turn_id")
+	}
 	pruneCodexClientMetadataKeys(existing)
 	return true
 }
@@ -858,6 +888,27 @@ func pruneCodexClientMetadataKeys(metadata map[string]any) {
 		if _, ok := codexClientMetadataKeys[key]; !ok {
 			delete(metadata, key)
 		}
+	}
+}
+
+// deleteClientMetadataTurnFields 从 client_metadata 内嵌的 turn metadata 里删键。
+func deleteClientMetadataTurnFields(clientMetadata map[string]any, keys ...string) {
+	if clientMetadata == nil {
+		return
+	}
+	raw, ok := clientMetadata[openAIWSTurnMetadataHeader].(string)
+	if !ok || raw == "" {
+		return
+	}
+	var metadata map[string]any
+	if err := json.Unmarshal([]byte(raw), &metadata); err != nil || metadata == nil {
+		return
+	}
+	for _, key := range keys {
+		delete(metadata, key)
+	}
+	if rebuilt, err := marshalCodexTurnMetadata(metadata); err == nil {
+		clientMetadata[openAIWSTurnMetadataHeader] = string(rebuilt)
 	}
 }
 
