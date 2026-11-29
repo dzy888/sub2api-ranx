@@ -115,6 +115,11 @@ func dropNonCodexConvergedHeaders(h http.Header, account *Account) {
 	// 当前 Codex 客户端不发送 Accept-Language（reqwest 不加默认值）；
 	// 各 agent 自带的语言偏好是客户端特征，mock 出口不再透传。
 	h.Del("accept-language")
+	// 同样不发任何时区头：账号时区已经写进 prompt 的 environment_context，
+	// 头只是额外的客户端特征。
+	h.Del("Oai-Client-Timezone")
+	h.Del("X-Openai-Timezone")
+	h.Del("X-Timezone")
 }
 
 // openAIWSConnScope 返回 WS 连接粘性与池复用使用的 scope。
