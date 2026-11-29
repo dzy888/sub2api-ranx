@@ -37,7 +37,8 @@ type OpenAIGatewayDependencies struct {
 	RPMCache         RPMCache
 	Harvest          *CodexHarvestService
 
-	SafetyPromptStore *SafetyPromptStore
+	SafetyPromptStore   *SafetyPromptStore
+	TLSFPProfileService *TLSFingerprintProfileService
 }
 
 func ProvideOpenAIGatewayService(d OpenAIGatewayDependencies) *OpenAIGatewayService {
@@ -49,6 +50,7 @@ func ProvideOpenAIGatewayService(d OpenAIGatewayDependencies) *OpenAIGatewayServ
 		d.BillingCache, d.Upstream, d.Deferred, d.OpenAITokens, d.GrokTokens, d.Pricing,
 		d.Channels, d.BalanceNotify, d.Settings, d.Quotas,
 		WithOpenAIRPMCache(d.RPMCache),
+		WithTLSFingerprintProfileService(d.TLSFPProfileService),
 		WithRegionalMetering(d.RegionalMetering),
 		func(s *OpenAIGatewayService) {
 			s.SetGroupAntiDistillationService(d.GroupProtection)

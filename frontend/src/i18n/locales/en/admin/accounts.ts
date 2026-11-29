@@ -1504,7 +1504,7 @@ export default {
         },
         tlsFingerprint: {
           label: 'TLS Fingerprint Simulation',
-          hint: 'Simulate Node.js/Claude Code client TLS fingerprint',
+          hint: 'Simulate the real client TLS handshake per platform: Node.js/Claude Code for Anthropic, rustls/Codex (with h2) for OpenAI',
           defaultProfile: 'Built-in Default',
           randomProfile: 'Random'
         },

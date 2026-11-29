@@ -52,7 +52,7 @@ func TestRegionalWebSocketPayloadAndExplicitProxy(t *testing.T) {
 	dialer := newConfiguredOpenAIWSClientDialer(cfg)
 	for _, p := range []string{"", account.URL} {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-		c, _, _, err := dialer.Dial(ctx, "ws://api.ws.test/v1/responses", http.Header{"Authorization": []string{"Bearer synthetic"}}, p)
+		c, _, _, err := dialer.Dial(ctx, "ws://api.ws.test/v1/responses", http.Header{"Authorization": []string{"Bearer synthetic"}}, p, nil)
 		require.NoError(t, err)
 		require.NoError(t, c.WriteJSON(ctx, map[string]string{"type": "response.create"}))
 		payload, err := c.ReadMessage(ctx)
@@ -97,7 +97,7 @@ func TestRegionalWebSocketAccountScope(t *testing.T) {
 	dialer := newConfiguredOpenAIWSClientDialer(cfg)
 	for _, id := range []int64{101, 102} {
 		ctx := upstreamroute.WithAccountID(t.Context(), id)
-		conn, _, _, err := dialer.Dial(ctx, "ws"+strings.TrimPrefix(upstream.URL, "http"), nil, "")
+		conn, _, _, err := dialer.Dial(ctx, "ws"+strings.TrimPrefix(upstream.URL, "http"), nil, "", nil)
 		require.NoError(t, err)
 		require.NoError(t, conn.Close())
 	}
@@ -118,14 +118,14 @@ func TestRegionalWebSocketRejectsRedirectAndNeverFallsBack(t *testing.T) {
 	require.NoError(t, err)
 	cfg := regionalWSConfig(t, proxy.URL, u.Hostname())
 	d := newConfiguredOpenAIWSClientDialer(cfg)
-	_, status, _, err := d.Dial(t.Context(), "ws"+strings.TrimPrefix(target.URL, "http"), nil, "")
+	_, status, _, err := d.Dial(t.Context(), "ws"+strings.TrimPrefix(target.URL, "http"), nil, "", nil)
 	require.Error(t, err)
 	require.Equal(t, 302, status)
 	require.Zero(t, targetHits.Load())
 	require.EqualValues(t, 1, proxyHits.Load())
 	t.Setenv("TEST_WS_REGION_PROXY", "http://user:private-secret@127.0.0.1:1")
 	d = newConfiguredOpenAIWSClientDialer(cfg)
-	_, _, _, err = d.Dial(t.Context(), "ws"+strings.TrimPrefix(target.URL, "http"), nil, "")
+	_, _, _, err = d.Dial(t.Context(), "ws"+strings.TrimPrefix(target.URL, "http"), nil, "", nil)
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "private-secret")
 	require.Zero(t, targetHits.Load())
@@ -145,7 +145,7 @@ func TestRegionalWebSocketHandshakeCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { _, _, _, err := d.Dial(ctx, "ws://api.ws.test/", nil, ""); done <- err }()
+	go func() { _, _, _, err := d.Dial(ctx, "ws://api.ws.test/", nil, "", nil); done <- err }()
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
@@ -182,7 +182,7 @@ func TestRegionalWebSocketDirectRedirectCannotBypassPolicy(t *testing.T) {
 	source := "ws" + strings.TrimPrefix(strings.Replace(redirect.URL, "127.0.0.1", "localhost", 1), "http")
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	_, status, _, err := dialer.Dial(ctx, source, nil, "")
+	_, status, _, err := dialer.Dial(ctx, source, nil, "", nil)
 	require.Error(t, err)
 	require.Equal(t, http.StatusFound, status)
 	require.Zero(t, targetCalls.Load(), "must not send a regional target through the first hop's direct transport")

@@ -2,8 +2,11 @@ package service
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"io"
 	"net"
 	"net/http"
@@ -22,6 +25,7 @@ import (
 	coderws "github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"go.uber.org/zap"
+	"golang.org/x/net/http2"
 )
 
 const openAIWSMessageReadLimitBytes int64 = 16 * 1024 * 1024
@@ -77,7 +81,7 @@ type openAIWSForceCloser interface {
 
 // openAIWSClientDialer 抽象 WS 建连器。
 type openAIWSClientDialer interface {
-	Dial(ctx context.Context, wsURL string, headers http.Header, proxyURL string) (openAIWSClientConn, int, http.Header, error)
+	Dial(ctx context.Context, wsURL string, headers http.Header, proxyURL string, profile *tlsfingerprint.Profile) (openAIWSClientConn, int, http.Header, error)
 }
 
 type openAIWSTransportMetricsDialer interface {
@@ -97,6 +101,7 @@ func newConfiguredOpenAIWSClientDialer(cfg *config.Config) openAIWSClientDialer 
 	}
 	return d
 }
+
 type coderOpenAIWSClientDialer struct {
 	upstreamRoutes    *upstreamroute.Router
 	upstreamRoutesErr error
@@ -138,6 +143,7 @@ func (d *coderOpenAIWSClientDialer) Dial(
 	wsURL string,
 	headers http.Header,
 	proxyURL string,
+	profile *tlsfingerprint.Profile,
 ) (openAIWSClientConn, int, http.Header, error) {
 	targetURL := strings.TrimSpace(wsURL)
 	if targetURL == "" {
@@ -172,8 +178,9 @@ func (d *coderOpenAIWSClientDialer) Dial(
 			rewriteRequestTimezoneHeaders(opts.HTTPHeader, wrapped.requestTimezone)
 		}
 	}
-	if proxy := strings.TrimSpace(proxyURL); proxy != "" {
-		proxyClient, err := d.proxyHTTPClient(proxy)
+	proxy := strings.TrimSpace(proxyURL)
+	if proxy != "" {
+		proxyClient, err := d.proxyHTTPClient(proxy, profile)
 		if err != nil {
 			if region != "" {
 				err = upstreamroute.TransportError(err)
@@ -181,6 +188,12 @@ func (d *coderOpenAIWSClientDialer) Dial(
 			return nil, 0, nil, err
 		}
 		opts.HTTPClient = proxyClient
+	} else if profile != nil {
+		directClient, err := d.directTLSClient(profile)
+		if err != nil {
+			return nil, 0, nil, err
+		}
+		opts.HTTPClient = directClient
 	}
 	if regionalEligible && d.upstreamRoutes != nil {
 		base := opts.HTTPClient
@@ -243,7 +256,7 @@ func (d *coderOpenAIWSClientDialer) Dial(
 	return wrapped, 0, respHeaders, nil
 }
 
-func (d *coderOpenAIWSClientDialer) proxyHTTPClient(proxy string) (*http.Client, error) {
+func (d *coderOpenAIWSClientDialer) proxyHTTPClient(proxy string, profile *tlsfingerprint.Profile) (*http.Client, error) {
 	if d == nil {
 		return nil, errors.New("openai ws dialer is nil")
 	}
@@ -255,35 +268,125 @@ func (d *coderOpenAIWSClientDialer) proxyHTTPClient(proxy string) (*http.Client,
 	if err != nil {
 		return nil, errors.New("invalid websocket proxy URL")
 	}
+	cacheKey := wsProxyClientCacheKey(normalizedProxy, profile)
 	now := time.Now().UnixNano()
 
 	d.proxyMu.Lock()
 	defer d.proxyMu.Unlock()
-	if entry, ok := d.proxyClients[normalizedProxy]; ok && entry != nil && entry.client != nil {
+	if entry, ok := d.proxyClients[cacheKey]; ok && entry != nil && entry.client != nil {
 		entry.lastUsedUnixNano = now
 		d.proxyHits.Add(1)
 		return entry.client, nil
 	}
 	d.cleanupProxyClientsLocked(now)
-	transport := &http.Transport{
-		DialContext:         (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-		MaxIdleConns:        openAIWSProxyTransportMaxIdleConns,
-		MaxIdleConnsPerHost: openAIWSProxyTransportMaxIdleConnsPerHost,
-		IdleConnTimeout:     openAIWSProxyTransportIdleConnTimeout,
-		TLSHandshakeTimeout: 10 * time.Second,
-		ForceAttemptHTTP2:   true,
-	}
-	if err := proxyutil.ConfigureTransportProxy(transport, parsedProxyURL); err != nil {
-		return nil, errors.New("invalid websocket proxy transport")
+	transport, err := newOpenAIWSTransport(profile, parsedProxyURL)
+	if err != nil {
+		return nil, err
 	}
 	client := &http.Client{Transport: transport}
-	d.proxyClients[normalizedProxy] = &openAIWSProxyClientEntry{
+	d.proxyClients[cacheKey] = &openAIWSProxyClientEntry{
 		client:           client,
 		lastUsedUnixNano: now,
 	}
 	d.ensureProxyClientCapacityLocked()
 	d.proxyMisses.Add(1)
 	return client, nil
+}
+
+// directTLSClient 直连时也必须走指纹 transport（没有代理时直接对目标做 TLS）。
+func (d *coderOpenAIWSClientDialer) directTLSClient(profile *tlsfingerprint.Profile) (*http.Client, error) {
+	if d == nil {
+		return nil, errors.New("openai ws dialer is nil")
+	}
+	cacheKey := wsProxyClientCacheKey("direct", profile)
+	now := time.Now().UnixNano()
+	d.proxyMu.Lock()
+	defer d.proxyMu.Unlock()
+	if entry, ok := d.proxyClients[cacheKey]; ok && entry != nil && entry.client != nil {
+		entry.lastUsedUnixNano = now
+		d.proxyHits.Add(1)
+		return entry.client, nil
+	}
+	d.cleanupProxyClientsLocked(now)
+	transport, err := newOpenAIWSTransport(profile, nil)
+	if err != nil {
+		return nil, err
+	}
+	client := &http.Client{Transport: transport}
+	d.proxyClients[cacheKey] = &openAIWSProxyClientEntry{client: client, lastUsedUnixNano: now}
+	d.ensureProxyClientCapacityLocked()
+	d.proxyMisses.Add(1)
+	return client, nil
+}
+
+// wsProxyClientCacheKey 是 WS 指纹客户端缓存的键：代理 + profile 维度。
+func wsProxyClientCacheKey(proxy string, profile *tlsfingerprint.Profile) string {
+	return proxy + "\x00" + wsTLSProfileKey(profile)
+}
+
+// wsTLSProfileKey 是客户端缓存的 profile 维度。nil 表示不伪装。
+func wsTLSProfileKey(profile *tlsfingerprint.Profile) string {
+	if profile == nil {
+		return ""
+	}
+	return fmt.Sprintf("%v", *profile)
+}
+
+// newOpenAIWSTransport 构建 WS 握手用 transport：profile 非空时用 uTLS 指纹拨号，
+// 按 profile 的 ALPN 决定是否保留 HTTP/2。
+func newOpenAIWSTransport(profile *tlsfingerprint.Profile, parsedProxyURL *url.URL) (*http.Transport, error) {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	transport := &http.Transport{
+		DialContext:         dialer.DialContext,
+		MaxIdleConns:        openAIWSProxyTransportMaxIdleConns,
+		MaxIdleConnsPerHost: openAIWSProxyTransportMaxIdleConnsPerHost,
+		IdleConnTimeout:     openAIWSProxyTransportIdleConnTimeout,
+		TLSHandshakeTimeout: 10 * time.Second,
+		ForceAttemptHTTP2:   true,
+	}
+	if profile == nil {
+		if parsedProxyURL != nil {
+			if err := proxyutil.ConfigureTransportProxy(transport, parsedProxyURL); err != nil {
+				return nil, errors.New("invalid websocket proxy transport")
+			}
+		}
+		return transport, nil
+	}
+	proxyHandledByFingerprint := false
+	if parsedProxyURL != nil {
+		switch strings.ToLower(parsedProxyURL.Scheme) {
+		case "socks5", "socks5h":
+			transport.DialTLSContext = tlsfingerprint.NewSOCKS5ProxyDialer(profile, parsedProxyURL).DialTLSContext
+			proxyHandledByFingerprint = true
+		case "http":
+			transport.DialTLSContext = tlsfingerprint.NewHTTPProxyDialer(profile, parsedProxyURL).DialTLSContext
+			proxyHandledByFingerprint = true
+		}
+	}
+	if !proxyHandledByFingerprint {
+		// 直连或 https 代理（指纹 dialer 不支持到代理本身的 TLS，回退标准代理）。
+		transport.DialTLSContext = tlsfingerprint.NewDialer(profile, nil).DialTLSContext
+		if parsedProxyURL != nil {
+			if err := proxyutil.ConfigureTransportProxy(transport, parsedProxyURL); err != nil {
+				return nil, errors.New("invalid websocket proxy transport")
+			}
+		}
+	}
+	h2 := false
+	for _, alpn := range profile.ALPNProtocols {
+		if strings.EqualFold(strings.TrimSpace(alpn), "h2") {
+			h2 = true
+		}
+	}
+	if h2 {
+		if _, err := http2.ConfigureTransports(transport); err != nil {
+			return nil, err
+		}
+	} else {
+		transport.ForceAttemptHTTP2 = false
+		transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+	}
+	return transport, nil
 }
 
 func (d *coderOpenAIWSClientDialer) cleanupProxyClientsLocked(nowUnixNano int64) {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -521,8 +522,8 @@ type wsSSEGuardHeaderDialer struct {
 	headers http.Header
 }
 
-func (d *wsSSEGuardHeaderDialer) Dial(ctx context.Context, url string, headers http.Header, proxy string) (openAIWSClientConn, int, http.Header, error) {
-	conn, status, _, err := d.wsSSETestDialer.Dial(ctx, url, headers, proxy)
+func (d *wsSSEGuardHeaderDialer) Dial(ctx context.Context, url string, headers http.Header, proxy string, profile *tlsfingerprint.Profile) (openAIWSClientConn, int, http.Header, error) {
+	conn, status, _, err := d.wsSSETestDialer.Dial(ctx, url, headers, proxy, profile)
 	return conn, status, d.headers, err
 }
 

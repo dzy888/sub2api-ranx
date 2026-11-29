@@ -553,6 +553,7 @@ type OpenAIGatewayService struct {
 	codexWSAnchors          codexWSAnchorStore
 	priorityScheduling      prioritySchedulingState
 	priorityAnalysis        priorityAnalysisFlights
+	tlsFPProfileService     *TLSFingerprintProfileService
 	excelBPSRecoveryMu      sync.Mutex
 	excelBPSRecoveryCancel  context.CancelFunc
 	excelBPSRecoveryDone    chan struct{}
@@ -681,6 +682,12 @@ type OpenAIGatewayOption func(*OpenAIGatewayService)
 // WithOpenAIRPMCache enables strict RPM accounting for OpenAI OAuth accounts.
 func WithOpenAIRPMCache(cache RPMCache) OpenAIGatewayOption {
 	return func(s *OpenAIGatewayService) { s.rpmCache = cache }
+}
+
+// WithTLSFingerprintProfileService supplies the TLS profile resolver for OpenAI
+// egress. Application Wire injects it; embedders may omit it (no fingerprint).
+func WithTLSFingerprintProfileService(service *TLSFingerprintProfileService) OpenAIGatewayOption {
+	return func(s *OpenAIGatewayService) { s.tlsFPProfileService = service }
 }
 
 // WithOpenAIAuthConnections supplies the durable grant service to standalone

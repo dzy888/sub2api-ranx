@@ -311,6 +311,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		Account:     account,
 		WSURL:       wsURL,
 		Headers:     wsHeaders,
+		TLSProfile:  s.resolveTLSFingerprintProfile(account),
 		HeadersFactory: func(factoryCtx context.Context, headers http.Header) (http.Header, error) {
 			latest, err := s.admitOpenAITurnForGroup(factoryCtx, groupID, enforceGroup, account, mappedModel)
 			if err != nil {

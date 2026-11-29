@@ -295,7 +295,7 @@ func TestRequestTimezoneEgressWebSocketFrames(t *testing.T) {
 	account := &Account{ID: 1, Platform: PlatformOpenAI}
 	ctx, cancel := context.WithTimeout(svc.withRequestTimezoneEgress(context.Background(), account), 5*time.Second)
 	defer cancel()
-	conn, _, _, err := newDefaultOpenAIWSClientDialer().Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), http.Header{"X-Timezone": []string{"Asia/Shanghai"}}, "")
+	conn, _, _, err := newDefaultOpenAIWSClientDialer().Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), http.Header{"X-Timezone": []string{"Asia/Shanghai"}}, "", nil)
 	require.NoError(t, err)
 	defer func() { _ = conn.Close() }()
 	require.Equal(t, "Asia/Tokyo", (<-headers).Get("X-Timezone"))

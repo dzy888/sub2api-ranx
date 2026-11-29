@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"net/http"
 	"net/url"
 )
@@ -30,9 +31,9 @@ type issue842LoopbackDialer struct {
 	delegate openAIWSClientDialer
 }
 
-func (d *issue842LoopbackDialer) Dial(ctx context.Context, address string, headers http.Header, proxy string) (openAIWSClientConn, int, http.Header, error) {
+func (d *issue842LoopbackDialer) Dial(ctx context.Context, address string, headers http.Header, proxy string, profile *tlsfingerprint.Profile) (openAIWSClientConn, int, http.Header, error) {
 	if address != "wss://chatgpt.com/backend-api/codex/responses" || proxy != "" {
 		return nil, 0, nil, fmt.Errorf("Issue842 refuses unexpected OAuth socket destination")
 	}
-	return d.delegate.Dial(ctx, d.target, headers, "")
+	return d.delegate.Dial(ctx, d.target, headers, "", profile)
 }

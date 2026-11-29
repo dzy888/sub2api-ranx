@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -172,7 +173,7 @@ func TestOpenAITurnAdmissionSimpleModeDoesNotRequireGroupMembership(t *testing.T
 
 type turnAdmissionDialerFunc func(context.Context, string, http.Header, string) (openAIWSClientConn, int, http.Header, error)
 
-func (f turnAdmissionDialerFunc) Dial(ctx context.Context, url string, headers http.Header, proxy string) (openAIWSClientConn, int, http.Header, error) {
+func (f turnAdmissionDialerFunc) Dial(ctx context.Context, url string, headers http.Header, proxy string, _ *tlsfingerprint.Profile) (openAIWSClientConn, int, http.Header, error) {
 	return f(ctx, url, headers, proxy)
 }
 

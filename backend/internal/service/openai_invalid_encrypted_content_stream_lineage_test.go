@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -171,7 +172,7 @@ type streamLineageSequenceDialer struct {
 	calls int
 }
 
-func (d *streamLineageSequenceDialer) Dial(context.Context, string, http.Header, string) (openAIWSClientConn, int, http.Header, error) {
+func (d *streamLineageSequenceDialer) Dial(context.Context, string, http.Header, string, *tlsfingerprint.Profile) (openAIWSClientConn, int, http.Header, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	idx := d.calls

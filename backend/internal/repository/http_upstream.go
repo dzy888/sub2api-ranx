@@ -1629,6 +1629,20 @@ func enableHTTP2KeepAlive(transport *http.Transport, protocolMode string) (*http
 //   - nil/空: 直连，使用 TLSFingerprintDialer
 //   - http/https: HTTP 代理，使用 HTTPProxyDialer（CONNECT 隧道 + utls 握手）
 //   - socks5: SOCKS5 代理，使用 SOCKS5ProxyDialer（SOCKS5 隧道 + utls 握手）
+//
+// profileSupportsHTTP2 判断 profile 是否声明 h2 ALPN。
+func profileSupportsHTTP2(profile *tlsfingerprint.Profile) bool {
+	if profile == nil {
+		return false
+	}
+	for _, alpn := range profile.ALPNProtocols {
+		if strings.EqualFold(strings.TrimSpace(alpn), "h2") {
+			return true
+		}
+	}
+	return false
+}
+
 func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *url.URL, profile *tlsfingerprint.Profile) (*http.Transport, error) {
 	transport := &http.Transport{
 		MaxIdleConns:          settings.maxIdleConns,
@@ -1638,6 +1652,16 @@ func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *u
 		ResponseHeaderTimeout: settings.responseHeaderTimeout,
 		// 禁用默认的 TLS，我们使用自定义的 DialTLSContext
 		ForceAttemptHTTP2: false,
+	}
+	// 配置带 h2 的 profile（rustls/Codex）时保留 HTTP/2 并启用健康探测；
+	// 只带 http/1.1 的 profile（Node/Claude Code）显式关闭 h2。
+	if profileSupportsHTTP2(profile) {
+		transport.ForceAttemptHTTP2 = true
+		if _, err := enableHTTP2KeepAlive(transport, upstreamProtocolModeOpenAIH2); err != nil {
+			return nil, err
+		}
+	} else {
+		transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
 	}
 
 	// 根据代理类型选择合适的 TLS 指纹 Dialer

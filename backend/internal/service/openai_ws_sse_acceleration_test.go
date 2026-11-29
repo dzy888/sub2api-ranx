@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -104,7 +105,7 @@ type wsSSETestDialer struct {
 	calls  atomic.Int32
 }
 
-func (d *wsSSETestDialer) Dial(context.Context, string, http.Header, string) (openAIWSClientConn, int, http.Header, error) {
+func (d *wsSSETestDialer) Dial(context.Context, string, http.Header, string, *tlsfingerprint.Profile) (openAIWSClientConn, int, http.Header, error) {
 	d.calls.Add(1)
 	return d.conn, d.status, http.Header{}, d.err
 }

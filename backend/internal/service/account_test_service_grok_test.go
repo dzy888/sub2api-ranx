@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"image"
 	"image/color"
 	"image/png"
@@ -562,7 +563,7 @@ type grokRealtimeTestDialer struct {
 	status    int
 }
 
-func (d *grokRealtimeTestDialer) Dial(_ context.Context, wsURL string, headers http.Header, proxyURL string) (openAIWSClientConn, int, http.Header, error) {
+func (d *grokRealtimeTestDialer) Dial(_ context.Context, wsURL string, headers http.Header, proxyURL string, _ *tlsfingerprint.Profile) (openAIWSClientConn, int, http.Header, error) {
 	d.lastURL = wsURL
 	d.lastAuth = headers.Get("Authorization")
 	d.lastProxy = proxyURL

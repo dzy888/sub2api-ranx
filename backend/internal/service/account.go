@@ -2999,12 +2999,11 @@ func (a *Account) IsAnthropicOAuthOrSetupToken() bool {
 	return a.Platform == PlatformAnthropic && (a.Type == AccountTypeOAuth || a.Type == AccountTypeSetupToken)
 }
 
-// IsTLSFingerprintEnabled 检查是否启用 TLS 指纹伪装
-// 仅适用于 Anthropic OAuth/SetupToken 类型账号
-// 启用后将模拟 Claude Code (Node.js) 客户端的 TLS 握手特征
+// IsTLSFingerprintEnabled 检查是否启用 TLS 指纹伪装。
+// 支持 Anthropic OAuth/SetupToken（模拟 Claude Code 的 Node.js 握手）与
+// OpenAI OAuth/SetupToken（模拟 Codex 的 rustls 握手）。
 func (a *Account) IsTLSFingerprintEnabled() bool {
-	// 仅支持 Anthropic OAuth/SetupToken 账号
-	if !a.IsAnthropicOAuthOrSetupToken() {
+	if !a.IsAnthropicOAuthOrSetupToken() && !(a.Platform == PlatformOpenAI && a.IsOpenAIOAuthLike()) {
 		return false
 	}
 	if a.Extra == nil {

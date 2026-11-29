@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -626,8 +627,8 @@ func TestOpenAIWSRateLimitFailoverError_OAuthKeepsSameAccountDeadline(t *testing
 // OAuth-like accounts whose normal endpoint cannot be overridden by base_url.
 type openAIWSQuotaLocalDialer struct{ url string }
 
-func (d *openAIWSQuotaLocalDialer) Dial(ctx context.Context, _ string, headers http.Header, _ string) (openAIWSClientConn, int, http.Header, error) {
-	return newDefaultOpenAIWSClientDialer().Dial(ctx, d.url, headers, "")
+func (d *openAIWSQuotaLocalDialer) Dial(ctx context.Context, _ string, headers http.Header, _ string, _ *tlsfingerprint.Profile) (openAIWSClientConn, int, http.Header, error) {
+	return newDefaultOpenAIWSClientDialer().Dial(ctx, d.url, headers, "", nil)
 }
 
 func openAIWSQuotaTestCredentials(accountType, baseURL string) map[string]any {

@@ -1608,7 +1608,7 @@ export default {
         },
         tlsFingerprint: {
           label: 'TLS 指纹模拟',
-          hint: '模拟 Node.js/Claude Code 客户端的 TLS 指纹',
+          hint: '按平台模拟真实客户端 TLS 握手：Anthropic 账号用 Node.js/Claude Code，OpenAI 账号用 rustls/Codex（含 h2）',
           defaultProfile: '内置默认',
           randomProfile: '随机'
         },
