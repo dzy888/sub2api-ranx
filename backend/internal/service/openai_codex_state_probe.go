@@ -346,6 +346,9 @@ func (s *OpenAIGatewayService) fireOpenAICodexStateShot(ctx context.Context, acc
 		headers.Set("x-codex-window-id", session+":0")
 	}
 	return fireOpenAICodexStateShotRequest(ctx, headers, model, turnState, cookie, func(req *http.Request) (*http.Response, error) {
+		if profile := s.resolveTLSFingerprintProfile(account); profile != nil {
+			return s.httpUpstream.DoWithTLS(req, proxy, account.ID, account.Concurrency, profile)
+		}
 		return s.httpUpstream.Do(req, proxy, account.ID, account.Concurrency)
 	})
 }

@@ -162,7 +162,12 @@ func (s *OpenAIGatewayService) requestCodexHarvestProbe(ctx context.Context, acc
 		return
 	}
 	out.Sent = true
-	resp, err := s.httpUpstream.Do(req, proxy, account.ID, account.Concurrency)
+	var resp *http.Response
+	if profile := s.resolveTLSFingerprintProfile(account); profile != nil {
+		resp, err = s.httpUpstream.DoWithTLS(req, proxy, account.ID, account.Concurrency, profile)
+	} else {
+		resp, err = s.httpUpstream.Do(req, proxy, account.ID, account.Concurrency)
+	}
 	if err != nil {
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()

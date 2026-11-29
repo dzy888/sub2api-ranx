@@ -233,6 +233,8 @@ func (s *OpenAIGatewayService) requestCodex780Shot(ctx context.Context, account 
 			defer client.CloseIdleConnections()
 			resp, err = client.Do(req)
 		}
+	} else if profile := s.resolveTLSFingerprintProfile(account); profile != nil {
+		resp, err = s.httpUpstream.DoWithTLS(req, proxy, account.ID, account.Concurrency, profile)
 	} else {
 		resp, err = s.httpUpstream.Do(req, proxy, account.ID, account.Concurrency)
 	}
