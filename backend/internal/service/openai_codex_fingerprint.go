@@ -881,6 +881,9 @@ var codexClientMetadataKeys = map[string]struct{}{
 	"x-codex-turn-state":                 {},
 	"x-codex-ws-stream-request-start-ms": {},
 	"ws_request_header_x_openai_internal_codex_responses_lite": {},
+	// WS 帧的 W3C 追踪上下文（codex-api/src/common.rs），有则保留。
+	"ws_request_header_traceparent": {},
+	"ws_request_header_tracestate":  {},
 }
 
 func pruneCodexClientMetadataKeys(metadata map[string]any) {

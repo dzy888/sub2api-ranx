@@ -1041,10 +1041,11 @@ func TestApplyCodexFingerprintClientMetadata_MockMode(t *testing.T) {
 
 	body := map[string]any{
 		"client_metadata": map[string]any{
-			"session_id":               "client-session",
-			"x-openai-subagent":        "collab_spawn",
-			"x-codex-parent-thread-id": "stale-parent",
-			"x-codex-turn-metadata":    `{"installation_id":"old","thread_source":"user"}`,
+			"session_id":                    "client-session",
+			"x-openai-subagent":             "collab_spawn",
+			"x-codex-parent-thread-id":      "stale-parent",
+			"ws_request_header_traceparent": "00-abc-def-01",
+			"x-codex-turn-metadata":         `{"installation_id":"old","thread_source":"user","parent_thread_id":"p","subagent_kind":"thread_spawn"}`,
 		},
 	}
 	require.True(t, applyCodexFingerprintClientMetadata(body, ids))
@@ -1053,6 +1054,7 @@ func TestApplyCodexFingerprintClientMetadata_MockMode(t *testing.T) {
 	assert.Equal(t, ids.threadID, metadata["thread_id"])
 	assert.NotContains(t, metadata, openAICodexSubagentHeader)
 	assert.NotContains(t, metadata, openAICodexParentThreadIDHeader)
+	assert.Equal(t, "00-abc-def-01", metadata["ws_request_header_traceparent"], "W3C 追踪上下文应保留")
 	embedded := metadata["x-codex-turn-metadata"].(string)
 	assert.Contains(t, embedded, `"thread_source":"user"`)
 	assert.NotContains(t, embedded, `"subagent_kind"`)
