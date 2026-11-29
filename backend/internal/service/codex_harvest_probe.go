@@ -142,6 +142,7 @@ func (s *OpenAIGatewayService) requestCodexHarvestProbe(ctx context.Context, acc
 		sessionID = uuid.NewString()
 	}
 	req.Header.Set("session_id", sessionID)
+	req.Header.Set("session-id", sessionID)
 	if err := resolveAndSetOpenAIChatGPTAccountHeaders(ctx, s.accountRepo, req.Header, account); err != nil {
 		out.Err = err
 		return
