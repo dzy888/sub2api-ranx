@@ -384,3 +384,30 @@ func TestOpenAISessionSlotCountParsing(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAISessionMaxConcurrencyAutoDerivesForMockSessions(t *testing.T) {
+	mock := func(limit, slots any, concurrency int) *Account {
+		extra := map[string]any{codexFingerprintModeExtraKey: "mock"}
+		if limit != nil {
+			extra[OpenAISessionMaxConcurrencyKey] = limit
+		}
+		if slots != nil {
+			extra[OpenAISessionSlotCountKey] = slots
+		}
+		return &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: concurrency, Extra: extra}
+	}
+
+	// 未配置时按「账号并发 ÷ 并发会话数」向上取整。
+	require.Equal(t, 13, mock(nil, 4, 50).OpenAISessionMaxConcurrency())
+	require.Equal(t, 4, mock(nil, 13, 50).OpenAISessionMaxConcurrency())
+	// 显式配置优先。
+	require.Equal(t, 6, mock(6, 4, 50).OpenAISessionMaxConcurrency())
+	// 非 mock 模式不推导，保持原有「未配置即不限」语义。
+	other := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 50, Extra: map[string]any{
+		codexFingerprintModeExtraKey: "session", OpenAISessionSlotCountKey: 4,
+	}}
+	require.Equal(t, 0, other.OpenAISessionMaxConcurrency())
+	// 缺会话数或账号并发时无法推导。
+	require.Equal(t, 0, mock(nil, nil, 50).OpenAISessionMaxConcurrency())
+	require.Equal(t, 0, mock(nil, 4, 0).OpenAISessionMaxConcurrency())
+}

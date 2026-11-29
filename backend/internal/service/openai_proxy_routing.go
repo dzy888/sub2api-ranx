@@ -13,12 +13,14 @@ const (
 	OpenAIProxyModeKey            = "openai_proxy_mode"
 	OpenAIProxyIDsKey             = "openai_proxy_ids"
 	OpenAIProxySessionAffinityKey = "openai_request_proxy_session_affinity"
-	// OpenAISessionMaxConcurrencyKey 限制单个会话在该账号上的并发。0/缺省为不限。
+	// OpenAISessionMaxConcurrencyKey 限制单个会话在该账号上的并发。
+	// mock 模式缺省按「账号并发 ÷ 并发会话数」向上取整推导；其它模式缺省为不限。
 	// 上游对同一 session 有路由级并发配额（route_rate_limit_exceeded，实测约 26），
-	// 收敛成少量会话后必须靠它把并发压在配额内，否则会触发重试退避。
+	// 显式配置可以比自动值更保守。
 	OpenAISessionMaxConcurrencyKey = "openai_session_max_concurrency"
-	// OpenAISessionSlotCountKey 是预期的并发会话数，只用于推导账号总并发
-	// （会话数 × 单会话上限）。0/缺省表示不推导，账号并发沿用原值。
+	// OpenAISessionSlotCountKey 是预期的并发会话数：mock 模式下上游可见的 session
+	// 数固定为该值，同时用于推导账号总并发（会话数 × 显式单会话上限）。
+	// 0/缺省表示不分桶、不推导，账号并发沿用原值。
 	OpenAISessionSlotCountKey = "openai_session_slot_count"
 	OpenAIProxyModeSingle     = "single"
 	OpenAIProxyModeRequest    = "request"
@@ -68,7 +70,29 @@ func (a *Account) OpenAIRequestProxyEnabled() bool {
 // exit behaves identically to a multi-exit account pinned to one, and measured
 // traffic stays on one IP either way.
 // OpenAISessionMaxConcurrency 返回单会话并发上限，0 表示不限。
+//
+// mock 会话模式未显式配置时按「账号并发 ÷ 并发会话数」向上取整自动推导：请求按
+// 会话哈希分桶，正常情况下每个会话的并发就是 账号并发 / N，自动上限不会比账号
+// 槽位更严；它只在会话分布严重倾斜时兜底，避免单个会话撞上游的按会话路由配额。
 func (a *Account) OpenAISessionMaxConcurrency() int {
+	if a == nil {
+		return 0
+	}
+	if limit := a.configuredOpenAISessionMaxConcurrency(); limit > 0 {
+		return limit
+	}
+	if a.GetCodexFingerprintMode() != codexFingerprintMock {
+		return 0
+	}
+	slots := a.OpenAISessionSlotCount()
+	if slots <= 0 || a.Concurrency <= 0 {
+		return 0
+	}
+	return (a.Concurrency + slots - 1) / slots
+}
+
+// configuredOpenAISessionMaxConcurrency 只返回显式配置值，不做推导。
+func (a *Account) configuredOpenAISessionMaxConcurrency() int {
 	if a == nil {
 		return 0
 	}
@@ -114,7 +138,8 @@ func (a *Account) OpenAISessionSlotCount() int {
 // openAISessionConcurrencyBudget 返回「会话数 × 单会话上限」能支撑的总并发。
 // 两者任一未配置时返回 0，表示不接管账号并发。
 func (a *Account) openAISessionConcurrencyBudget() int {
-	limit := a.OpenAISessionMaxConcurrency()
+	// 会话并发预算只认显式配置：自动上限本身依赖账号并发，拿它回推会自我循环。
+	limit := a.configuredOpenAISessionMaxConcurrency()
 	slots := a.OpenAISessionSlotCount()
 	if limit <= 0 || slots <= 0 {
 		return 0
