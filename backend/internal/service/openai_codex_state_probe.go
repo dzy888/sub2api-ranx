@@ -326,7 +326,8 @@ func openAICodexStateProbeUnsupportedReason(account *Account, requestedModel str
 //
 // 这里刻意不带 x-openai-internal-codex-responses-lite 头、也不复用打票（harvest）的请求体：
 // 「续接回新票 = 降智」这条判据只在这种完整请求（门票长度 780）上实测验证过，
-// lite 形态（292/332 长度的票）上没有验证。每发用新的 session_id，也与验证时一致。
+// lite 形态（292/332 长度的票）上没有验证。session 在收敛模式下固定到账号的一个
+// mock 会话桶，避免定时探测在上游不断制造新会话；未开收敛时每发仍用新的 session_id。
 func (s *OpenAIGatewayService) fireOpenAICodexStateShot(ctx context.Context, account *Account, token, model, proxy, turnState, cookie string) (openAICodexStateShot, error) {
 
 	headers := make(http.Header)
@@ -335,6 +336,9 @@ func (s *OpenAIGatewayService) fireOpenAICodexStateShot(ctx context.Context, acc
 		return openAICodexStateShot{}, err
 	}
 	applyOpenAICodexTicketHarvestIdentity(headers, model)
+	if session := convergedProbeSessionID(account); session != "" {
+		headers.Set("session_id", session)
+	}
 	return fireOpenAICodexStateShotRequest(ctx, headers, model, turnState, cookie, func(req *http.Request) (*http.Response, error) {
 		return s.httpUpstream.Do(req, proxy, account.ID, account.Concurrency)
 	})
@@ -368,7 +372,9 @@ func fireOpenAICodexPromptShotRequest(ctx context.Context, headers http.Header, 
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("OpenAI-Beta", "responses=experimental")
-	req.Header.Set("session_id", uuid.NewString())
+	if strings.TrimSpace(req.Header.Get("session_id")) == "" {
+		req.Header.Set("session_id", uuid.NewString())
+	}
 	// Never carry a business turn, request size, or compressed/lite body into a probe.
 	for _, name := range []string{responsesLiteHeaderKey, openAICodexTurnStateHeader, "Cookie", "Content-Length", "Content-Encoding", "conversation_id", "x-codex-turn-metadata"} {
 		req.Header.Del(name)

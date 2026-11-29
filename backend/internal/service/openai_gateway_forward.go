@@ -819,13 +819,17 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		stageCodexFingerprintIDs(c, nil)
 		// 指纹收敛：一次性解析收敛 ID，请求体和出站头共享同一份 IDs（保证 turn_id 等随机字段一致）。
 		// fingerprintIDs 在此处解析，后续 buildUpstreamRequest 中使用同一份。
-		if !isCompactRequest && !harvestPins {
+		//
+		// legacy compact 的请求体形态不同，跳过体改写；但它的出站 session 同样属于
+		// 上游可见的会话，必须跟着收敛，否则 compact 会以客户端原会话（网关还会在
+		// 缺头时随机造一个）出站，绕过 mock 会话数上限。
+		if !harvestPins {
 			var clientHeaders http.Header
 			if c != nil && c.Request != nil {
 				clientHeaders = c.Request.Header
 			}
 			fpIDs := resolveCodexFingerprintIDsFromGin(c, account, clientHeaders, body)
-			if fpIDs != nil {
+			if fpIDs != nil && !isCompactRequest {
 				if applyCodexFingerprintClientMetadata(decoded, fpIDs) {
 					markDecodedModified()
 				}

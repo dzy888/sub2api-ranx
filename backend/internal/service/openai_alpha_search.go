@@ -287,6 +287,17 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchResponsesWebSearchRequest(c
 	}
 	applyCodexAccountIdentityHeaders(req.Header, codexAccountIdentitySource(c, account), apiKeyID)
 	enforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(account))
+	// alpha search 与 /responses 走同一个 codex 后端，收敛时必须同形：否则每次
+	// 搜索都会以客户端原会话出站，绕过 mock 会话数上限。
+	if account.UsesOpenAICodexProtocol() {
+		applyCodexAccountDeviceIdentity(req.Header, account)
+		if ids := resolveCodexFingerprintIDsFromGin(c, account, c.Request.Header, body); ids != nil {
+			applyCodexFingerprintHeaders(req.Header, ids)
+			applyCodexOutboundEnvelope(req.Header)
+			req.Header.Set("Session_ID", ids.sessionID)
+			req.Header.Set("Conversation_ID", ids.sessionID)
+		}
+	}
 	applyOpenAIAPIKeyIdentityHeaders(req.Header, account, s.codexIdentityOverrideUA(account))
 	account.ApplyHeaderOverridesWithContext(req.Context(), req.Header)
 	return req, nil

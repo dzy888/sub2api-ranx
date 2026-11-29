@@ -519,3 +519,49 @@ func TestOpenAIPassthroughCompactFallbackSecondStreamFailureUsesStandardErrorPat
 	require.Equal(t, proxy.URL(), upstream.lastProxyURL)
 	requireCompactEventsAttributedTo(t, events, proxy)
 }
+
+func TestOpenAICompactLegacyPathUsesConvergedMockSession(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	account := newTestOAuthAccount(1, map[string]any{
+		codexFingerprintModeExtraKey: "mock",
+		OpenAISessionSlotCountKey:    2,
+	})
+	account.Name = "openai-oauth-compact"
+	account.Concurrency = 1
+	account.Status = StatusActive
+	account.Schedulable = true
+	account.Credentials = map[string]any{"access_token": "oauth-token", "chatgpt_account_id": "chatgpt-account"}
+
+	mockResponse := func() *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"id":"resp_compact","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}}`)),
+		}
+	}
+	run := func(session string) *http.Request {
+		body := []byte(`{"model":"gpt-5.5","stream":false,"instructions":"compact-test","input":[]}`)
+		c := newOpenAICompactFallbackTestContext(t, "/v1/responses/compact")
+		c.Request.Body = io.NopCloser(bytes.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		if session != "" {
+			c.Request.Header.Set("session-id", session)
+		}
+		upstream := &httpUpstreamRecorder{resp: mockResponse()}
+		svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+		_, err := svc.Forward(context.Background(), c, account, body)
+		require.NoError(t, err)
+		require.Len(t, upstream.requests, 1)
+		return upstream.requests[0]
+	}
+
+	first := run("client-conversation-a")
+	// compact 也必须带收敛后的自洽身份，而不是客户端原会话或随机 session。
+	require.Equal(t, first.Header.Get("session-id"), first.Header.Get("session_id"))
+	require.Equal(t, first.Header.Get("session-id"), first.Header.Get("thread-id"))
+	require.NotEqual(t, "client-conversation-a", first.Header.Get("session-id"))
+	require.NotEmpty(t, first.Header.Get("x-codex-installation-id"))
+	// 同一会话仍落在同一个 mock 会话上。
+	again := run("client-conversation-a")
+	require.Equal(t, first.Header.Get("session-id"), again.Header.Get("session-id"))
+}

@@ -97,6 +97,28 @@ func resolveOpenAIUpstreamSessionPoolSlot(account *Account, pool *openAIUpstream
 	return pool.hash % uint64(slots), true
 }
 
+// convergedProbeSessionID 返回定时探针应使用的固定会话。
+//
+// 探针不走客户端流量，若沿用原来的「每发一个随机 session」，上游会话数会被探测
+// 流量稀释（半小时一次的质量检查一天就能造出上百个会话）。收敛开启时把探针固定
+// 到账号的一个 mock 会话桶里，既不新增会话，也不与业务会话抢太多配额。
+// 未开收敛时返回空串，调用方保持原有随机 session。
+func convergedProbeSessionID(account *Account) string {
+	if account == nil {
+		return ""
+	}
+	seed, ok := codexFingerprintSeed(account.Extra)
+	if !ok || account.GetCodexFingerprintMode() == codexFingerprintOff {
+		return ""
+	}
+	slots := account.OpenAISessionSlotCount()
+	if slots <= 0 {
+		return resolveConvergedSessionIDForClient(seed, "probe")
+	}
+	slot := xxhash.Sum64String("probe:"+strconv.FormatInt(account.ID, 10)) % uint64(slots)
+	return resolveConvergedPoolSessionID(seed, slot)
+}
+
 // codexFingerprintIDsContextKey 是暂存在 gin context 的收敛 ID 集合键。
 // 由 Forward（非透传）或 forwardOpenAIPassthrough（透传）解析后写入，请求
 // 构造器读取用于出站头改写——请求体与出站头必须共享同一份 IDs，保证

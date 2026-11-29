@@ -74,3 +74,15 @@ func TestCodexSkipHarvestExtraStaysOnSchedulerProjection(t *testing.T) {
 	require.NotContains(t, got, "unrelated_admin_flag")
 	require.False(t, isSchedulerNeutralExtraKey(service.OpenAICodexSkipHarvestExtraKey))
 }
+
+func TestSessionGateExtrasStayOnSchedulerProjection(t *testing.T) {
+	got := filterSchedulerExtra(map[string]any{
+		service.OpenAISessionMaxConcurrencyKey: 4,
+		service.OpenAISessionSlotCountKey:      4,
+		"unrelated_admin_flag":                 true,
+	})
+	// 选号返回的账号投影缺这两个键时，会话闸门与 mock 会话池会静默失效。
+	require.Equal(t, 4, got[service.OpenAISessionMaxConcurrencyKey])
+	require.Equal(t, 4, got[service.OpenAISessionSlotCountKey])
+	require.NotContains(t, got, "unrelated_admin_flag")
+}

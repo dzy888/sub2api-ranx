@@ -1698,6 +1698,11 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		"rpm_sticky_buffer",
 		"max_sessions",
 		"session_idle_timeout_minutes",
+		// 会话闸门与 mock 会话池跑在选号返回的账号投影上：缺这两个键时
+		// OpenAISessionSlotCount/OpenAISessionMaxConcurrency 恒为 0，闸门与分桶
+		// 会静默失效（表现为上游照旧看到无限多个会话）。
+		service.OpenAISessionMaxConcurrencyKey,
+		service.OpenAISessionSlotCountKey,
 		"openai_oauth_responses_websockets_v2_enabled",
 		"openai_oauth_responses_websockets_v2_mode",
 		"openai_apikey_responses_websockets_v2_enabled",

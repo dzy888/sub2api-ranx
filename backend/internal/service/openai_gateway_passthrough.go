@@ -223,27 +223,27 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			}
 
 			stageCodexFingerprintIDs(c, nil)
-			// 指纹收敛：与非透传路径同门控（仅 OAuth、legacy compact 形态跳过）。
-			// 一次性解析收敛 ID：请求体 client_metadata 在此改写（raw 字节外科
-			// 手术，透传热路径禁全量 Unmarshal），出站头改写由请求构造器读取
-			// context 中的同一份 IDs 完成（turn_id 等随机字段两侧必须一致）。
-			if !isOpenAIResponsesCompactPath(c) {
-				var clientHeaders http.Header
-				if c != nil && c.Request != nil {
-					clientHeaders = c.Request.Header
-				}
-				fpIDs := resolveCodexFingerprintIDsFromGin(c, account, clientHeaders, body)
-				if fpIDs != nil {
-					fpBody, fpChanged, fpErr := applyCodexFingerprintClientMetadataRaw(body, fpIDs)
-					if fpErr != nil {
-						return nil, fpErr
-					}
-					if fpChanged {
-						body = fpBody
-					}
-				}
-				stageCodexFingerprintIDs(c, fpIDs)
+			// 指纹收敛：与非透传路径同门控（仅 OAuth）。一次性解析收敛 ID：请求体
+			// client_metadata 在此改写（raw 字节外科手术，透传热路径禁全量
+			// Unmarshal），出站头改写由请求构造器读取 context 中的同一份 IDs 完成
+			// （turn_id 等随机字段两侧必须一致）。
+			//
+			// legacy compact 的体形态不同，跳过体改写，但出站头同样要收敛。
+			var clientHeaders http.Header
+			if c != nil && c.Request != nil {
+				clientHeaders = c.Request.Header
 			}
+			fpIDs := resolveCodexFingerprintIDsFromGin(c, account, clientHeaders, body)
+			if fpIDs != nil && !isOpenAIResponsesCompactPath(c) {
+				fpBody, fpChanged, fpErr := applyCodexFingerprintClientMetadataRaw(body, fpIDs)
+				if fpErr != nil {
+					return nil, fpErr
+				}
+				if fpChanged {
+					body = fpBody
+				}
+			}
+			stageCodexFingerprintIDs(c, fpIDs)
 		}
 	}
 	if account != nil && account.IsOpenAI() && !account.IsCopilotSDKEnabled() {

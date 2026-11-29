@@ -1178,3 +1178,32 @@ func TestMockEnvelopeCarriesWindowNumberAndRequestKind(t *testing.T) {
 	require.EqualValues(t, 1, parsed["window_number"])
 	require.Equal(t, ids.windowID, parsed["window_id"])
 }
+
+func TestConvergedProbeSessionIDStaysInsidePool(t *testing.T) {
+	account := newTestOAuthAccount(4400, map[string]any{
+		codexFingerprintModeExtraKey: "mock",
+		OpenAISessionSlotCountKey:    4,
+	})
+	first := convergedProbeSessionID(account)
+	require.NotEmpty(t, first)
+	require.Equal(t, first, convergedProbeSessionID(account), "探针会话必须稳定")
+	// 必须落在配置的会话桶里，而不是新造一个会话。
+	slot := xxhash.Sum64String(fmt.Sprintf("probe:%d", account.ID)) % 4
+	require.Equal(t, resolveConvergedPoolSessionID(testCodexFingerprintSeed, slot), first)
+	// 不同账号落到各自种子的会话。
+	other := newTestOAuthAccount(4401, map[string]any{
+		codexFingerprintModeExtraKey: "mock",
+		OpenAISessionSlotCountKey:    4,
+	})
+	require.NotEqual(t, first, convergedProbeSessionID(other))
+
+	// 未配置会话数时仍给一个稳定会话，但按账号种子派生。
+	noSlots := newTestOAuthAccount(4402, map[string]any{codexFingerprintModeExtraKey: "mock"})
+	stable := convergedProbeSessionID(noSlots)
+	require.NotEmpty(t, stable)
+	require.Equal(t, stable, convergedProbeSessionID(noSlots))
+
+	// 未开收敛时保持原有随机 session。
+	require.Empty(t, convergedProbeSessionID(newTestOAuthAccount(4403, nil)))
+	require.Empty(t, convergedProbeSessionID(nil))
+}
