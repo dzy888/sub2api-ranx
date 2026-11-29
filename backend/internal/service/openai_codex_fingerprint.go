@@ -112,6 +112,9 @@ func dropNonCodexConvergedHeaders(h http.Header, account *Account) {
 	}
 	h.Del("session_id")
 	h.Del("x-codex-installation-id")
+	// 当前 Codex 客户端不发送 Accept-Language（reqwest 不加默认值）；
+	// 各 agent 自带的语言偏好是客户端特征，mock 出口不再透传。
+	h.Del("accept-language")
 }
 
 // openAIWSConnScope 返回 WS 连接粘性与池复用使用的 scope。
