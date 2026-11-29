@@ -1613,6 +1613,44 @@ func enableHTTP2KeepAlive(transport *http.Transport, protocolMode string) (*http
 	return h2, nil
 }
 
+func isFingerprintProxyScheme(proxyURL *url.URL) bool {
+	if proxyURL == nil {
+		return false
+	}
+	switch strings.ToLower(proxyURL.Scheme) {
+	case "socks5", "socks5h", "http":
+		return true
+	default:
+		return false
+	}
+}
+
+// buildFingerprintHTTP2Transport 用 http2.Transport + 指纹 dialer 建连。
+// https 代理无法在指纹 dialer 里完成到代理本身的 TLS，由调用方回退 http/1.1。
+func buildFingerprintHTTP2Transport(settings poolSettings, proxyURL *url.URL, profile *tlsfingerprint.Profile) (*http2.Transport, error) {
+	transport := &http2.Transport{
+		ReadIdleTimeout: openAIHTTP2ReadIdleTimeout,
+		PingTimeout:     openAIHTTP2PingTimeout,
+	}
+	wrap := func(fn func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string, *tls.Config) (net.Conn, error) {
+		return func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+			return fn(ctx, network, addr)
+		}
+	}
+	switch {
+	case proxyURL == nil:
+		transport.DialTLSContext = wrap(tlsfingerprint.NewDialer(profile, nil).DialTLSContext)
+	case strings.EqualFold(proxyURL.Scheme, "socks5"), strings.EqualFold(proxyURL.Scheme, "socks5h"):
+		transport.DialTLSContext = wrap(tlsfingerprint.NewSOCKS5ProxyDialer(profile, proxyURL).DialTLSContext)
+	case strings.EqualFold(proxyURL.Scheme, "http"):
+		transport.DialTLSContext = wrap(tlsfingerprint.NewHTTPProxyDialer(profile, proxyURL).DialTLSContext)
+	default:
+		return nil, fmt.Errorf("unsupported fingerprint proxy scheme %q", proxyURL.Scheme)
+	}
+	_ = settings
+	return transport, nil
+}
+
 // buildUpstreamTransportWithTLSFingerprint 构建带 TLS 指纹伪装的 Transport
 // 使用 utls 库模拟 Claude CLI 的 TLS 指纹
 //
@@ -1643,7 +1681,13 @@ func profileSupportsHTTP2(profile *tlsfingerprint.Profile) bool {
 	return false
 }
 
-func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *url.URL, profile *tlsfingerprint.Profile) (*http.Transport, error) {
+func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *url.URL, profile *tlsfingerprint.Profile) (http.RoundTripper, error) {
+	// h2 profile：Go 的 http.Transport 不会在自定义 DialTLSContext 下升级 HTTP/2
+	// （它把连接断言成 *tls.Conn），ALPN 协商出 h2 后仍按 1.1 发帧会被服务器拒绝。
+	// 直接用 http2.Transport，指纹 dialer 返回的 uTLS 连接实现了 ConnectionState。
+	if profileSupportsHTTP2(profile) && (proxyURL == nil || isFingerprintProxyScheme(proxyURL)) {
+		return buildFingerprintHTTP2Transport(settings, proxyURL, profile)
+	}
 	transport := &http.Transport{
 		MaxIdleConns:          settings.maxIdleConns,
 		MaxIdleConnsPerHost:   settings.maxIdleConnsPerHost,
@@ -1653,16 +1697,8 @@ func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *u
 		// 禁用默认的 TLS，我们使用自定义的 DialTLSContext
 		ForceAttemptHTTP2: false,
 	}
-	// 配置带 h2 的 profile（rustls/Codex）时保留 HTTP/2 并启用健康探测；
-	// 只带 http/1.1 的 profile（Node/Claude Code）显式关闭 h2。
-	if profileSupportsHTTP2(profile) {
-		transport.ForceAttemptHTTP2 = true
-		if _, err := enableHTTP2KeepAlive(transport, upstreamProtocolModeOpenAIH2); err != nil {
-			return nil, err
-		}
-	} else {
-		transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
-	}
+	// 这里只剩 http/1.1 profile 或 https 代理回退。
+	transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
 
 	// 根据代理类型选择合适的 TLS 指纹 Dialer
 	if proxyURL == nil {

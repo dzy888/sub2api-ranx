@@ -334,7 +334,7 @@ func wsTLSProfileKey(profile *tlsfingerprint.Profile) string {
 
 // newOpenAIWSTransport 构建 WS 握手用 transport：profile 非空时用 uTLS 指纹拨号，
 // 按 profile 的 ALPN 决定是否保留 HTTP/2。
-func newOpenAIWSTransport(profile *tlsfingerprint.Profile, parsedProxyURL *url.URL) (*http.Transport, error) {
+func newOpenAIWSTransport(profile *tlsfingerprint.Profile, parsedProxyURL *url.URL) (http.RoundTripper, error) {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
 		DialContext:         dialer.DialContext,
@@ -372,21 +372,36 @@ func newOpenAIWSTransport(profile *tlsfingerprint.Profile, parsedProxyURL *url.U
 			}
 		}
 	}
-	h2 := false
+	if wsProfileSupportsHTTP2(profile) && !proxyIsHTTPS(parsedProxyURL) {
+		// http.Transport 在自定义 DialTLSContext 下不会升级 HTTP/2，用 http2.Transport。
+		h2 := &http2.Transport{
+			ReadIdleTimeout: 30 * time.Second,
+			PingTimeout:     15 * time.Second,
+			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+				return transport.DialTLSContext(ctx, network, addr)
+			},
+		}
+		return h2, nil
+	}
+	transport.ForceAttemptHTTP2 = false
+	transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+	return transport, nil
+}
+
+func proxyIsHTTPS(proxyURL *url.URL) bool {
+	return proxyURL != nil && strings.EqualFold(proxyURL.Scheme, "https")
+}
+
+func wsProfileSupportsHTTP2(profile *tlsfingerprint.Profile) bool {
+	if profile == nil {
+		return false
+	}
 	for _, alpn := range profile.ALPNProtocols {
 		if strings.EqualFold(strings.TrimSpace(alpn), "h2") {
-			h2 = true
+			return true
 		}
 	}
-	if h2 {
-		if _, err := http2.ConfigureTransports(transport); err != nil {
-			return nil, err
-		}
-	} else {
-		transport.ForceAttemptHTTP2 = false
-		transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
-	}
-	return transport, nil
+	return false
 }
 
 func (d *coderOpenAIWSClientDialer) cleanupProxyClientsLocked(nowUnixNano int64) {
@@ -448,8 +463,15 @@ func closeOpenAIWSProxyClient(client *http.Client) {
 	if client == nil || client.Transport == nil {
 		return
 	}
-	if transport, ok := client.Transport.(*http.Transport); ok && transport != nil {
-		transport.CloseIdleConnections()
+	switch transport := client.Transport.(type) {
+	case *http.Transport:
+		if transport != nil {
+			transport.CloseIdleConnections()
+		}
+	case *http2.Transport:
+		if transport != nil {
+			transport.CloseIdleConnections()
+		}
 	}
 }
 
