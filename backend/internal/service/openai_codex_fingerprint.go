@@ -97,6 +97,22 @@ func resolveOpenAIUpstreamSessionPoolSlot(account *Account, pool *openAIUpstream
 	return pool.hash % uint64(slots), true
 }
 
+// openAIWSConnScope 返回 WS 连接粘性与池复用使用的 scope。
+//
+// 收敛账号按出站 mock 会话分桶，保证「连接所在的桶」和「出站 session_id」一致：
+// 上游看到的连接数随会话数收敛，而不是随客户端对话数增长。未收敛账号沿用
+// 调用方的客户端会话 scope。
+func openAIWSConnScope(c *gin.Context, account *Account, fallback string) string {
+	fallback = strings.TrimSpace(fallback)
+	if account == nil || account.GetCodexFingerprintMode() != codexFingerprintMock {
+		return fallback
+	}
+	if slot, ok := resolveOpenAIUpstreamSessionPoolSlot(account, stagedOpenAIUpstreamSessionPool(c)); ok {
+		return fmt.Sprintf("pool:%d", slot)
+	}
+	return fallback
+}
+
 // convergedProbeSessionID 返回定时探针应使用的固定会话。
 //
 // 探针不走客户端流量，若沿用原来的「每发一个随机 session」，上游会话数会被探测

@@ -191,6 +191,13 @@ func applyOpenAICodexBetaFeatures(c *gin.Context, account *Account, h http.Heade
 	if h == nil {
 		return
 	}
+	// 收敛账号统一声明同一组特性：客户端各自带的集合会同时进入连接池兼容键和
+	// 上游可见的握手头，集合不同就无法复用连接、形态也不一致。网关实际只用到
+	// remote_compaction_v2，写死即可。
+	if account != nil && account.IsOpenAIOAuthLike() && account.GetCodexFingerprintMode() != codexFingerprintOff {
+		h.Set("x-codex-beta-features", openAIRemoteCompactionV2Feature)
+		return
+	}
 	if isOpenAINativeCompactionV2(c) {
 		ensureOpenAIRemoteCompactionV2BetaFeature(h)
 		return

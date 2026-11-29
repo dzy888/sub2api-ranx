@@ -195,7 +195,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	}
 	storeDisabled := s.isOpenAIWSStoreDisabledInRequest(reqBody, account)
 	if stateStore != nil && storeDisabled && previousResponseID == "" && sessionHash != "" {
-		if connID, ok := stateStore.GetSessionConn(groupID, sessionHash); ok {
+		if connID, ok := stateStore.GetSessionConn(groupID, openAIWSConnScope(c, account, sessionHash)); ok {
 			preferredConnID = connID
 		}
 	}
@@ -204,8 +204,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		preferredConnID = anchor.connID
 	}
 	storeDisabledConnMode := s.openAIWSStoreDisabledConnMode()
-	forceNewConnByPolicy := shouldForceNewConnOnStoreDisabled(storeDisabledConnMode, lastFailureReason)
-	forceNewConn := forceNewConnByPolicy && storeDisabled && previousResponseID == "" && sessionHash != "" && preferredConnID == ""
+	forceNewConn := shouldForceNewConnForAccount(
+		storeDisabledConnMode, lastFailureReason,
+		storeDisabled, previousResponseID, sessionHash, preferredConnID, account,
+	)
 	wsHeaders, sessionResolution, buildHdrErr := s.buildOpenAIWSHeaders(
 		ctx,
 		c,
@@ -1181,7 +1183,7 @@ readLoop:
 		stateStore.BindResponseConn(responseID, lease.ConnID(), ttl)
 	}
 	if stateStore != nil && storeDisabled && sessionHash != "" {
-		stateStore.BindSessionConn(groupID, sessionHash, lease.ConnID(), s.openAIWSSessionStickyTTL())
+		stateStore.BindSessionConn(groupID, openAIWSConnScope(c, account, sessionHash), lease.ConnID(), s.openAIWSSessionStickyTTL())
 	}
 	firstTokenMsValue := -1
 	if firstTokenMs != nil {

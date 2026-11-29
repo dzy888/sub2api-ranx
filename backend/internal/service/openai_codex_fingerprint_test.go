@@ -1207,3 +1207,31 @@ func TestConvergedProbeSessionIDStaysInsidePool(t *testing.T) {
 	require.Empty(t, convergedProbeSessionID(newTestOAuthAccount(4403, nil)))
 	require.Empty(t, convergedProbeSessionID(nil))
 }
+
+func TestOpenAIWSConnScopeFollowsOutboundBucket(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	account := newTestOAuthAccount(4500, map[string]any{
+		codexFingerprintModeExtraKey: string(codexFingerprintMock),
+		OpenAISessionSlotCountKey:    4,
+	})
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	hash := fmt.Sprintf("%016x", xxhash.Sum64String("conversation-a"))
+	StageOpenAIUpstreamSessionPool(c, hash)
+
+	scope := openAIWSConnScope(c, account, "thread-scope")
+	value, ok := parseOpenAISessionHash(hash)
+	require.True(t, ok)
+	slot, placed := resolveOpenAIUpstreamSessionPoolSlot(account, &openAIUpstreamSessionPool{hash: value})
+	require.True(t, placed)
+	require.Equal(t, fmt.Sprintf("pool:%d", slot), scope, "连接粘性必须跟出站会话同一个桶")
+	require.Equal(t, scope, OpenAIUpstreamSessionScope(account, hash))
+
+	// 非收敛模式保留客户端执行作用域。
+	plain := &Account{ID: 4501, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: map[string]any{
+		codexFingerprintModeExtraKey: "session", OpenAISessionSlotCountKey: 4,
+	}}
+	require.Equal(t, "thread-scope", openAIWSConnScope(c, plain, "thread-scope"))
+	// 未暂存会话池时回退。
+	empty, _ := gin.CreateTestContext(httptest.NewRecorder())
+	require.Equal(t, "thread-scope", openAIWSConnScope(empty, account, "thread-scope"))
+}

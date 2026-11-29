@@ -400,6 +400,20 @@ func (s *OpenAIGatewayService) openAIWSStoreDisabledConnMode() string {
 	}
 }
 
+// shouldForceNewConnForAccount 决定本次 turn 是否强制新建上游连接。
+//
+// strict 模式的「store=false 首帧必新建」是为了在共享连接上保证会话隔离。
+// 指纹收敛后握手身份已经是账号级/桶级的：连接池按身份分桶，复用只发生在同一个
+// mock 会话内，隔离仍由池键保证。因此收敛账号可以复用空闲连接，上游看到的是
+// 「每个 mock 会话少量连接」，而不是「每段对话一条新连接」。
+func shouldForceNewConnForAccount(mode, lastFailureReason string, storeDisabled bool, previousResponseID, sessionHash, preferredConnID string, account *Account) bool {
+	if !shouldForceNewConnOnStoreDisabled(mode, lastFailureReason) ||
+		!storeDisabled || previousResponseID != "" || sessionHash == "" || preferredConnID != "" {
+		return false
+	}
+	return account.GetCodexFingerprintMode() == codexFingerprintOff
+}
+
 func shouldForceNewConnOnStoreDisabled(mode, lastFailureReason string) bool {
 	switch mode {
 	case openAIWSStoreDisabledConnModeOff:
