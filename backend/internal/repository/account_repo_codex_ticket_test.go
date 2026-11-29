@@ -86,3 +86,14 @@ func TestSessionGateExtrasStayOnSchedulerProjection(t *testing.T) {
 	require.Equal(t, 4, got[service.OpenAISessionSlotCountKey])
 	require.NotContains(t, got, "unrelated_admin_flag")
 }
+
+func TestTLSFingerprintExtrasStayOnSchedulerProjection(t *testing.T) {
+	got := filterSchedulerExtra(map[string]any{
+		"enable_tls_fingerprint":     true,
+		"tls_fingerprint_profile_id": int64(7),
+		"unrelated_admin_flag":       true,
+	})
+	require.Equal(t, true, got["enable_tls_fingerprint"])
+	require.Equal(t, int64(7), got["tls_fingerprint_profile_id"])
+	require.NotContains(t, got, "unrelated_admin_flag")
+}

@@ -1703,6 +1703,10 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		// 会静默失效（表现为上游照旧看到无限多个会话）。
 		service.OpenAISessionMaxConcurrencyKey,
 		service.OpenAISessionSlotCountKey,
+		// TLS 指纹开关与模板同样只存在于 extra：缺了它们，选号返回的账号
+		// IsTLSFingerprintEnabled 恒为 false，出站会静默退回 Go TLS。
+		"enable_tls_fingerprint",
+		"tls_fingerprint_profile_id",
 		"openai_oauth_responses_websockets_v2_enabled",
 		"openai_oauth_responses_websockets_v2_mode",
 		"openai_apikey_responses_websockets_v2_enabled",
