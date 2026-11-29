@@ -97,6 +97,23 @@ func resolveOpenAIUpstreamSessionPoolSlot(account *Account, pool *openAIUpstream
 	return pool.hash % uint64(slots), true
 }
 
+// dropNonCodexConvergedHeaders 删掉当前 Codex 不发、但网关历史遗留的两个出站头。
+//
+//   - session_id：真实客户端只发 session-id（codex-api/src/endpoint/responses.rs
+//     的 build_session_headers），下划线形式是网关内部读写用的。
+//   - x-codex-installation-id：当前 Codex 只把安装标识放进 client_metadata 与
+//     turn metadata（responses_metadata.rs），不再作为请求头发送。
+//
+// 两者仍在 client_metadata / turn metadata 里，信息不丢。只在 mock 模式删除，
+// 其它模式保持原样以免影响存量兼容。
+func dropNonCodexConvergedHeaders(h http.Header, account *Account) {
+	if h == nil || account == nil || account.GetCodexFingerprintMode() != codexFingerprintMock {
+		return
+	}
+	h.Del("session_id")
+	h.Del("x-codex-installation-id")
+}
+
 // openAIWSConnScope 返回 WS 连接粘性与池复用使用的 scope。
 //
 // 收敛账号按出站 mock 会话分桶，保证「连接所在的桶」和「出站 session_id」一致：
@@ -435,6 +452,8 @@ type codexFingerprintIDs struct {
 	parentThreadID string
 	subagentKind   string
 	threadSource   string
+	// sandboxTag 是 mock 会话里缺省补齐的沙箱标签，与账号设备 OS 一致。
+	sandboxTag string
 	// isRootTurn 表示本请求是该会话的首个 turn（root 形态）。
 	// 真实 Codex 的 root turn 不带 x-openai-subagent，thread_id 等于 session_id，
 	// thread metadata 的 thread_source 是 "user"；只有真正 spawn 出来的并行
@@ -519,6 +538,7 @@ func resolveCodexFingerprintIDsWithPool(account *Account, clientSessionID string
 		ids.isRootTurn = true
 		ids.threadID = ids.sessionID
 		ids.threadSource = openAICodexThreadSourceUser
+		ids.sandboxTag = codexSandboxTagForAccount(account)
 		ids.windowID = codexWindowID(ids.threadID, ids.windowNumber)
 		return ids
 	}
@@ -683,10 +703,15 @@ func applyCodexFingerprintHeaders(h http.Header, ids *codexFingerprintIDs) {
 		if ids.threadSource != "" {
 			fields["thread_source"] = ids.threadSource
 		}
-		// sandbox_mode 由客户端每次 turn 必写（sandbox_tags.rs:50），收敛模式下
-		// 客户端若没带则补齐，避免出站稳定缺一个字段。
+		// sandbox / sandbox_mode 由客户端每次 turn 必写（sandbox_tags.rs），
+		// 客户端若没带则按账号设备 OS 补齐，避免出站稳定缺字段。
 		if _, exists := fields["sandbox_mode"]; !exists {
 			fields["sandbox_mode"] = openAICodexSandboxModeWorkspaceWrite
+		}
+		// sandbox 是平台相关的（seatbelt/seccomp/windows_sandbox），客户端在别的
+		// OS 上带来会与收敛后的 UA 设备段自相矛盾，一律按账号设备覆盖。
+		if ids.sandboxTag != "" {
+			fields["sandbox"] = ids.sandboxTag
 		}
 	}
 	// 真实 Codex 的每次 turn 都显式声明 request_kind=turn（见 codex-rs
@@ -795,6 +820,11 @@ func applyCodexFingerprintToClientMetadataMap(existing map[string]any, ids *code
 		}
 		if _, exists := fields["sandbox_mode"]; !exists {
 			fields["sandbox_mode"] = openAICodexSandboxModeWorkspaceWrite
+		}
+		// sandbox 是平台相关的（seatbelt/seccomp/windows_sandbox），客户端在别的
+		// OS 上带来会与收敛后的 UA 设备段自相矛盾，一律按账号设备覆盖。
+		if ids.sandboxTag != "" {
+			fields["sandbox"] = ids.sandboxTag
 		}
 	}
 	rewriteClientMetadataEmbeddedTurnMetadata(existing, fields)

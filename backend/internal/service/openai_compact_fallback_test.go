@@ -557,10 +557,11 @@ func TestOpenAICompactLegacyPathUsesConvergedMockSession(t *testing.T) {
 
 	first := run("client-conversation-a")
 	// compact 也必须带收敛后的自洽身份，而不是客户端原会话或随机 session。
-	require.Equal(t, first.Header.Get("session-id"), first.Header.Get("session_id"))
+	// mock 收敛后只发 Codex 的下划线外形式（session-id/thread-id）。
+	require.Empty(t, first.Header.Get("session_id"))
+	require.Empty(t, first.Header.Get("x-codex-installation-id"), "安装标识只走 client_metadata")
 	require.Equal(t, first.Header.Get("session-id"), first.Header.Get("thread-id"))
 	require.NotEqual(t, "client-conversation-a", first.Header.Get("session-id"))
-	require.NotEmpty(t, first.Header.Get("x-codex-installation-id"))
 	// 同一会话仍落在同一个 mock 会话上。
 	again := run("client-conversation-a")
 	require.Equal(t, first.Header.Get("session-id"), again.Header.Get("session-id"))

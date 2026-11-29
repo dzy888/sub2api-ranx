@@ -858,6 +858,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	}
 	s.detachOpenAIWSReadableProviderHeaders(ctx, req.Header, account)
 	s.pinBoundCodexTicketHarvestIdentity(req, account)
+	dropNonCodexConvergedHeaders(req.Header, account)
 
 	if account.IsCopilotSDKEnabled() {
 		return req, nil

@@ -1013,7 +1013,23 @@ func TestApplyCodexFingerprintHeaders_MockMode(t *testing.T) {
 	assert.NotContains(t, metadata, `"subagent_kind"`)
 	assert.NotContains(t, metadata, `"parent_thread_id"`)
 	assert.Contains(t, metadata, `"sandbox_mode":"workspace-write"`)
-	assert.Contains(t, metadata, `"sandbox":"seatbelt"`, "未指定字段必须保留")
+
+	// sandbox 是平台字段，按账号设备 OS 覆盖，客户端在别 OS 上带来的值不留。
+	profile, ok := resolveCodexDeviceProfile(account)
+	require.True(t, ok)
+	wantSandbox := "seccomp"
+	switch profile.os {
+	case "Mac OS X":
+		wantSandbox = "seatbelt"
+	case "Windows":
+		wantSandbox = "windows_sandbox"
+	}
+	assert.Contains(t, metadata, `"sandbox":"`+wantSandbox+`"`, "客户端值应被账号设备覆盖")
+
+	// 客户端没带 sandbox 时同样补齐同一个值。
+	bare := http.Header{}
+	applyCodexFingerprintHeaders(bare, ids)
+	assert.Contains(t, bare.Get("x-codex-turn-metadata"), `"sandbox":"`+wantSandbox+`"`)
 }
 
 func TestApplyCodexFingerprintClientMetadata_MockMode(t *testing.T) {

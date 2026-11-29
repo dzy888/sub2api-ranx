@@ -224,6 +224,7 @@ func (s *OpenAIGatewayService) buildOpenAIWSHeaders(
 	}
 	s.detachOpenAIWSReadableProviderHeaders(ctx, headers, account)
 	s.restoreBoundCodexTicketHarvestIdentity(ctx, headers, account)
+	dropNonCodexConvergedHeaders(headers, account)
 
 	if account != nil {
 		s.debugLogGatewaySnapshot("UPSTREAM_WS_HANDSHAKE", headers, nil, map[string]string{

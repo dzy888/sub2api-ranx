@@ -494,6 +494,7 @@ func (s *OpenAIGatewayService) forwardAsAnthropic(
 		return nil, err
 	}
 	s.pinBoundCodexTicketHarvestIdentity(upstreamReq, account)
+	dropNonCodexConvergedHeaders(upstreamReq.Header, account)
 
 	// 7. Send request
 	proxyURL := ""

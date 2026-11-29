@@ -2260,6 +2260,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 		s.requestTimezoneHeaders(ctx, account, c.Request.Header, req.Header)
 	}
 	s.pinBoundCodexTicketHarvestIdentity(req, account)
+	dropNonCodexConvergedHeaders(req.Header, account)
 
 	if err := applyMappedGPT55LiteCompatibility(req, account, body); err != nil {
 		return nil, err

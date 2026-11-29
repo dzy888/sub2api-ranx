@@ -296,6 +296,7 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchResponsesWebSearchRequest(c
 			applyCodexOutboundEnvelope(req.Header)
 			req.Header.Set("Session_ID", ids.sessionID)
 			req.Header.Set("Conversation_ID", ids.sessionID)
+			dropNonCodexConvergedHeaders(req.Header, account)
 		}
 	}
 	applyOpenAIAPIKeyIdentityHeaders(req.Header, account, s.codexIdentityOverrideUA(account))

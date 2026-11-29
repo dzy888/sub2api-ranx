@@ -197,18 +197,47 @@ var codexDeviceProfiles = [...]codexDeviceProfile{
 	{"Windows", "11", "x86_64", "WindowsTerminal"},
 }
 
-// resolveCodexDeviceSuffix 按账号种子确定性选择一份设备指纹。
-// 无种子（未开收敛的账号）时返回空串，由调用方保留 canonical UA 原样。
-func resolveCodexDeviceSuffix(account *Account) string {
+// resolveCodexDeviceProfile 按账号种子确定性选择一份设备指纹。
+// 无种子（未开收敛的账号）时返回 false，由调用方保留 canonical UA 原样。
+func resolveCodexDeviceProfile(account *Account) (codexDeviceProfile, bool) {
 	if account == nil {
-		return ""
+		return codexDeviceProfile{}, false
 	}
 	seed, ok := codexFingerprintSeed(account.Extra)
 	if !ok {
-		return ""
+		return codexDeviceProfile{}, false
 	}
 	sum := sha256.Sum256([]byte("sub2api:codex-device-profile:v1:" + seed))
-	return codexDeviceProfiles[int(sum[0])%len(codexDeviceProfiles)].String()
+	return codexDeviceProfiles[int(sum[0])%len(codexDeviceProfiles)], true
+}
+
+// resolveCodexDeviceSuffix 返回设备指纹字符串；无种子时为空串。
+func resolveCodexDeviceSuffix(account *Account) string {
+	profile, ok := resolveCodexDeviceProfile(account)
+	if !ok {
+		return ""
+	}
+	return profile.String()
+}
+
+// codexSandboxTagForAccount 返回与该账号设备 OS 一致的 sandbox 标签。
+// 真实 Codex 每次 turn 的 turn metadata 都写 sandbox（codex-rs
+// sandbox_tags.rs 的 SandboxType::as_metric_tag）：macOS=seatbelt、
+// Linux=seccomp、Windows=windows_sandbox。客户端没带时按账号设备补齐，
+// 避免出站缺一个每回合必有的字段（或带上别的机器的值）。
+func codexSandboxTagForAccount(account *Account) string {
+	profile, ok := resolveCodexDeviceProfile(account)
+	if !ok {
+		return ""
+	}
+	switch profile.os {
+	case "Mac OS X":
+		return "seatbelt"
+	case "Windows":
+		return "windows_sandbox"
+	default:
+		return "seccomp"
+	}
 }
 
 // applyCodexAccountDeviceIdentity 只替换 UA 的设备指纹段，originator 与版本段
