@@ -14,7 +14,15 @@ import (
 const (
 	openAIAccountStateUpdateTimeout = 5 * time.Second
 	openAIOAuth429FallbackCooldown  = 5 * time.Second
-	openAIOAuth429RetryWindow       = 2 * time.Minute
+	// 同账号 429 重试窗口。它决定「连续限流多久之后才判定这个号真的该停」。
+	// 窗口内每个 429 都按 codex-rs 的 Backoff 预算（5 次、服务端 Retry-After 优先）
+	// 原地重试，不 park；窗口一过，第一个 429 就把账号 park 掉并删除窗口，
+	// 之后同一波限流里的 429 全部原样漏给客户端（单账号部署还会转成 503）。
+	//
+	// 2 分钟只覆盖得住一两波短抖动：实测单号 50 并发、300KB 请求体时，上游的
+	// 限流是持续的，2 分钟一到就进入「park 5 秒 → 重新计数 → 再漏 429」的循环。
+	// 10 分钟让重试预算覆盖整段饱和期，只在真正持续十分钟都恢复不了时才 park。
+	openAIOAuth429RetryWindow = 10 * time.Minute
 	// 与 codex-rs 一致：429 走 RetryPolicy::Backoff，
 	// `server_retry_delay().unwrap_or_else(|| backoff(base, attempt))`
 	// （protocol/error.rs retry_delay、codex-client/retry.rs backoff）。
