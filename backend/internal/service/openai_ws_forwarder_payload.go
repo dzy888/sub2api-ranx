@@ -285,7 +285,7 @@ func stageWSFingerprintIDsRaw(c *gin.Context, account *Account, body []byte) {
 	if c.Request != nil {
 		clientHeaders = c.Request.Header
 	}
-	stageCodexFingerprintIDs(c, resolveCodexFingerprintIDsFromRequestWithBody(account, clientHeaders, body))
+	stageCodexFingerprintIDs(c, resolveCodexFingerprintIDsFromGin(c, account, clientHeaders, body))
 }
 
 func (s *OpenAIGatewayService) buildOpenAIWSCreatePayload(reqBody map[string]any, account *Account) map[string]any {

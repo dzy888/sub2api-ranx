@@ -391,7 +391,7 @@ func (h *OpenAIGatewayHandler) admitOpenAIWSTurnForPricing(
 		return nil, nil, service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is busy, please retry later", nil)
 	}
 	// 会话级闸门：与 HTTP 同一套上游会话配额，WS 长连接不能绕过。
-	sessionRelease, sessionAdmitted := h.tryAcquireOpenAISessionSlot(ctx, account, sessionHash)
+	sessionRelease, sessionAdmitted := h.tryAcquireOpenAISessionSlot(c, ctx, account, sessionHash)
 	if !sessionAdmitted {
 		if accountRelease != nil {
 			accountRelease()
@@ -3088,15 +3088,39 @@ func (h *OpenAIGatewayHandler) acquireOpenAISessionSlot(c *gin.Context, account 
 	if account == nil {
 		return nil, nil
 	}
+	// 指纹解析在 Forward 里完成，会话池哈希必须在准入阶段先落在 gin context。
+	service.StageOpenAIUpstreamSessionPool(c, sessionHash)
 	limit := account.OpenAISessionMaxConcurrency()
 	if limit <= 0 || strings.TrimSpace(sessionHash) == "" {
 		return nil, nil
 	}
-	// 本会话满时溢出到同账号的其它空闲会话：否则并发会卡在热点会话上排队，
-	// 而账号里其它会话是空的（上游按会话计配额，空会话不去用就是浪费）。
-	release, usedScope, err := h.concurrencyHelper.AcquireSessionSlotWithOverflowWaitTimeout(
-		c, account.ID, sessionHash, limit, h.openAISessionWaitTimeout(), isStream, streamStarted,
-	)
+	scope := service.OpenAIUpstreamSessionScope(account, sessionHash)
+	pooled := scope != sessionHash
+	release := func() {}
+	var err error
+	var usedScope string
+	if pooled {
+		// 会话池下每个 scope 就是一个固定的上游会话；溢出到别的会话会让出站
+		// session_id 与闸门计数错位，所以只在本会话排队。
+		release, err = h.concurrencyHelper.AcquireSessionSlotWaitTimeout(
+			c, account.ID, scope, limit, h.openAISessionWaitTimeout(), isStream, streamStarted,
+		)
+	} else {
+		// 本会话满时溢出到同账号的其它空闲会话：否则并发会卡在热点会话上排队，
+		// 而账号里其它会话是空的（上游按会话计配额，空会话不去用就是浪费）。
+		var overflowErr error
+		release, usedScope, overflowErr = h.concurrencyHelper.AcquireSessionSlotWithOverflowWaitTimeout(
+			c, account.ID, scope, limit, h.openAISessionWaitTimeout(), isStream, streamStarted,
+		)
+		err = overflowErr
+		if usedScope != "" && usedScope != scope {
+			reqLog.Debug("openai.session_slot_overflowed",
+				zap.Int64("account_id", account.ID),
+				zap.String("requested_scope", scope),
+				zap.String("used_scope", usedScope),
+			)
+		}
+	}
 	if err != nil {
 		var concurrencyErr *ConcurrencyError
 		status, errType, code, message := concurrencyErrorResponse(err, "session")
@@ -3106,13 +3130,6 @@ func (h *OpenAIGatewayHandler) acquireOpenAISessionSlot(c *gin.Context, account 
 		}
 		writeError(status, errType, code, message)
 		return nil, err
-	}
-	if usedScope != "" && usedScope != sessionHash {
-		reqLog.Debug("openai.session_slot_overflowed",
-			zap.Int64("account_id", account.ID),
-			zap.String("requested_scope", sessionHash),
-			zap.String("used_scope", usedScope),
-		)
 	}
 	return release, nil
 }
@@ -3129,15 +3146,21 @@ func (h *OpenAIGatewayHandler) acquireOpenAISessionSlot(c *gin.Context, account 
 //
 // 与 HTTP 路径同一条上游会话配额：账号配置了单会话上限就必须生效，
 // 否则一条 WS 长连接池可以无限展开同一会话的并发 turn。
-func (h *OpenAIGatewayHandler) tryAcquireOpenAISessionSlot(ctx context.Context, account *service.Account, sessionHash string) (func(), bool) {
-	if h == nil || h.concurrencyHelper == nil || h.concurrencyHelper.concurrencyService == nil || account == nil {
+func (h *OpenAIGatewayHandler) tryAcquireOpenAISessionSlot(c *gin.Context, ctx context.Context, account *service.Account, sessionHash string) (func(), bool) {
+	if account == nil {
+		return nil, true
+	}
+	// 与 HTTP 路径一致：准入阶段先暂存会话池哈希，供后续指纹解析使用。
+	service.StageOpenAIUpstreamSessionPool(c, sessionHash)
+	if h == nil || h.concurrencyHelper == nil || h.concurrencyHelper.concurrencyService == nil {
 		return nil, true
 	}
 	limit := account.OpenAISessionMaxConcurrency()
 	if limit <= 0 || strings.TrimSpace(sessionHash) == "" {
 		return nil, true
 	}
-	result, err := h.concurrencyHelper.concurrencyService.AcquireSessionSlot(ctx, account.ID, sessionHash, limit)
+	scope := service.OpenAIUpstreamSessionScope(account, sessionHash)
+	result, err := h.concurrencyHelper.concurrencyService.AcquireSessionSlot(ctx, account.ID, scope, limit)
 	if err != nil || result == nil {
 		// 会话槽位查询失败时按放行处理：会话闸门是保护性限流，
 		// 不应让 Redis 抖动放大成连接失败（账号槽位仍然是硬约束）。
@@ -3868,7 +3891,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 		// 会话级闸门：上游按 session 计路由配额，WS 长连接同样算同一会话并发。
 		// 拿不到会话槽位就把账号槽位还回去、排除该账号后换号。
-		sessionReleaseFunc, sessionAdmitted := h.tryAcquireOpenAISessionSlot(ctx, account, sessionHash)
+		sessionReleaseFunc, sessionAdmitted := h.tryAcquireOpenAISessionSlot(c, ctx, account, sessionHash)
 		if !sessionAdmitted {
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()

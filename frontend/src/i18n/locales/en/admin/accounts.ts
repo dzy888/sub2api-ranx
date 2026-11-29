@@ -898,7 +898,7 @@ export default {
     proxySessionMaxConcurrencyHint: 'How many requests one session may run at once; the rest queue. Upstream budgets routing per session (about 26 measured), so capping here avoids the retry backoff that follows a 429. Empty means unlimited.',
     proxySessionMaxConcurrencyOff: 'Unlimited',
     proxySessionSlotCount: 'Concurrent sessions',
-    proxySessionSlotCountHint: 'How many sessions you expect at once. Account concurrency is derived as sessions x per-session cap; an explicitly entered concurrency wins.',
+    proxySessionSlotCountHint: 'How many sessions you expect at once. Upstream sees at most this many sessions (fingerprint convergence buckets client sessions into them), and account concurrency is derived as sessions x per-session cap; an explicitly entered concurrency wins.',
     proxySessionBudgetPreview: 'Account concurrency will be set to {budget}',
     proxyGroup: 'Account proxy group (from IP management)',
     proxyRequestHint: 'For ordinary OpenAI OAuth and BPS. Use only selected proxies, preferring the exit with the fewest in-flight account requests, including within one session. The account concurrency limit is unchanged; unavailable proxies never fall back to a direct connection. Authorization and maintenance use the first usable selected proxy.',

@@ -232,7 +232,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				if c != nil && c.Request != nil {
 					clientHeaders = c.Request.Header
 				}
-				fpIDs := resolveCodexFingerprintIDsFromRequestWithBody(account, clientHeaders, body)
+				fpIDs := resolveCodexFingerprintIDsFromGin(c, account, clientHeaders, body)
 				if fpIDs != nil {
 					fpBody, fpChanged, fpErr := applyCodexFingerprintClientMetadataRaw(body, fpIDs)
 					if fpErr != nil {

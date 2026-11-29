@@ -564,6 +564,19 @@ func (h *ConcurrencyHelper) AcquireSessionSlotWithOverflowWaitTimeout(c *gin.Con
 	return release, usedScope, err
 }
 
+// AcquireSessionSlotWaitTimeout 与 AcquireSessionSlotWithOverflowWaitTimeout
+// 相同，但不允许溢出到同账号的其它会话。
+//
+// 会话池模式（账号配置了并发会话数）下，scope 就是出站 session_id 对应的桶；
+// 溢出会让请求落到别的桶的配额上，却仍声明自己的 session_id，上游看到的单会话
+// 并发就会超过配置上限。
+func (h *ConcurrencyHelper) AcquireSessionSlotWaitTimeout(c *gin.Context, accountID int64, scope string, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool) (func(), error) {
+	return h.waitForSlotWithPingAcquire(c, "session", maxConcurrency, timeout, isStream, streamStarted, true,
+		func(ctx context.Context) (*service.AcquireResult, error) {
+			return h.concurrencyService.AcquireSessionSlot(ctx, accountID, scope, maxConcurrency)
+		})
+}
+
 // sessionOverflowScanLimit 是会话溢出时最多检查的同账号会话数。
 const sessionOverflowScanLimit = 64
 

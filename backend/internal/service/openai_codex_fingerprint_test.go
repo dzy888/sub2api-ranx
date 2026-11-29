@@ -3,10 +3,12 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -611,7 +613,9 @@ func TestApplyCodexFingerprintPromptCacheKey_MapRawEquivalence(t *testing.T) {
 			rawCM, _ := rawBody["client_metadata"].(map[string]any)
 			require.Equal(t, ids.sessionID, mapCM["session_id"])
 			require.Equal(t, mapCM["session_id"], rawCM["session_id"])
-			require.Equal(t, "keep", rawCM["trace"])
+			// 收敛模式按 Codex 官方键集合重建 client_metadata，客户端自定义键被洗掉。
+			require.NotContains(t, rawCM, "trace")
+			require.NotContains(t, mapCM, "trace")
 		})
 	}
 
@@ -1212,4 +1216,64 @@ func TestResolveCodexFingerprintIDs_ThreadStaysInsideSession(t *testing.T) {
 		require.LessOrEqual(t, len(threads), codexLegacyThreadsPerSession-1,
 			"会话 %s 的子线程数超过了 V1 单会话上限", sid)
 	}
+}
+
+func TestCodexFingerprintSessionPoolCapsUpstreamSessions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	account := newTestOAuthAccount(4300, map[string]any{
+		codexFingerprintModeExtraKey: string(codexFingerprintSubagent),
+		OpenAISessionSlotCountKey:    4,
+	})
+	sessions := map[string]map[string]struct{}{}
+	for i := 0; i < 200; i++ {
+		clientSession := fmt.Sprintf("client-%d", i)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		StageOpenAIUpstreamSessionPool(c, fmt.Sprintf("%016x", xxhash.Sum64String(clientSession)))
+		headers := http.Header{}
+		headers.Set("session-id", clientSession)
+		ids := resolveCodexFingerprintIDsFromGin(c, account, headers, nil)
+		require.NotNil(t, ids)
+		if sessions[ids.sessionID] == nil {
+			sessions[ids.sessionID] = map[string]struct{}{}
+		}
+		sessions[ids.sessionID][ids.threadID] = struct{}{}
+		if ids.isRootTurn {
+			require.Equal(t, ids.sessionID, ids.threadID, "root 线程必须等于会话 ID")
+			require.Empty(t, ids.parentThreadID)
+			require.Equal(t, openAICodexThreadSourceUser, ids.threadSource)
+		} else {
+			require.Equal(t, ids.sessionID, ids.parentThreadID, "子线程的父线程必须是本会话")
+			require.Equal(t, openAICodexThreadSourceSubagent, ids.threadSource)
+		}
+	}
+	require.Len(t, sessions, 4, "配置 4 个并发会话后上游只能看到 4 个 session")
+	for sid, threads := range sessions {
+		require.LessOrEqual(t, len(threads), codexSubagentThreadsPerSession,
+			"会话 %s 的线程数超过 Codex 单会话上限", sid)
+		require.Greater(t, len(threads), 0)
+	}
+}
+
+func TestOpenAIUpstreamSessionScopeMatchesPoolPlacement(t *testing.T) {
+	account := newTestOAuthAccount(4301, map[string]any{
+		codexFingerprintModeExtraKey: string(codexFingerprintSubagent),
+		OpenAISessionSlotCountKey:    5,
+	})
+	for i := 0; i < 50; i++ {
+		hash := fmt.Sprintf("%016x", xxhash.Sum64String(fmt.Sprintf("scope-%d", i)))
+		scope := OpenAIUpstreamSessionScope(account, hash)
+		require.NotEqual(t, hash, scope, "配置会话数后闸门 scope 必须换成池桶")
+		value, ok := parseOpenAISessionHash(hash)
+		require.True(t, ok)
+		slot, _, placed := resolveOpenAIUpstreamSessionPoolPlacement(account, &openAIUpstreamSessionPool{hash: value})
+		require.True(t, placed)
+		require.Equal(t, fmt.Sprintf("pool:%d", slot), scope, "闸门桶必须与出站会话桶一致")
+	}
+}
+
+func TestOpenAIUpstreamSessionScopeWithoutSlotsIsIdentity(t *testing.T) {
+	account := newTestOAuthAccount(4302, map[string]any{codexFingerprintModeExtraKey: string(codexFingerprintSubagent)})
+	require.Equal(t, "abc", OpenAIUpstreamSessionScope(account, "abc"))
+	require.Equal(t, "abc", OpenAIUpstreamSessionScope(nil, "abc"))
+	require.Equal(t, "", OpenAIUpstreamSessionScope(nil, ""))
 }

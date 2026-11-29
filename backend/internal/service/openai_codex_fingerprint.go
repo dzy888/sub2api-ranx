@@ -12,11 +12,93 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
+
+// openAIUpstreamSessionPoolKey 暂存本请求的会话哈希，供上游会话池收敛使用。
+// 与并发闸门使用的 sessionHash 同源，保证「闸门分桶」与「出站 session_id」
+// 永远是同一个桶；账号的会话数上限在解析时读取，failover 换号后不会沿用上一个
+// 账号的上限。
+const openAIUpstreamSessionPoolKey = "openai_upstream_session_pool"
+
+type openAIUpstreamSessionPool struct {
+	hash uint64
+}
+
+// StageOpenAIUpstreamSessionPool 记录本次请求的会话哈希（幂等）。
+// 在准入阶段调用，先于 Forward/透传中的指纹解析。
+func StageOpenAIUpstreamSessionPool(c *gin.Context, sessionHash string) {
+	if c == nil {
+		return
+	}
+	hash, ok := parseOpenAISessionHash(sessionHash)
+	if !ok {
+		c.Set(openAIUpstreamSessionPoolKey, (*openAIUpstreamSessionPool)(nil))
+		return
+	}
+	c.Set(openAIUpstreamSessionPoolKey, &openAIUpstreamSessionPool{hash: hash})
+}
+
+func stagedOpenAIUpstreamSessionPool(c *gin.Context) *openAIUpstreamSessionPool {
+	if c == nil {
+		return nil
+	}
+	value, ok := c.Get(openAIUpstreamSessionPoolKey)
+	if !ok {
+		return nil
+	}
+	pool, _ := value.(*openAIUpstreamSessionPool)
+	return pool
+}
+
+// parseOpenAISessionHash 接受 GenerateSessionHash 产出的 16 位十六进制哈希，
+// 也接受任意非空标识（非十六进制时退化为 xxhash），保证桶位稳定。
+func parseOpenAISessionHash(raw string) (uint64, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, false
+	}
+	if value, err := strconv.ParseUint(raw, 16, 64); err == nil {
+		return value, true
+	}
+	return xxhash.Sum64String(raw), true
+}
+
+// OpenAIUpstreamSessionScope 返回会话并发闸门使用的 scope。
+// 配置了并发会话数时，同一桶内的所有客户端会话共用一个闸门，上游每个会话的
+// 并发上限才对得上；未配置时沿用客户端会话哈希（一对一）。
+func OpenAIUpstreamSessionScope(account *Account, sessionHash string) string {
+	if account == nil {
+		return sessionHash
+	}
+	slots := account.OpenAISessionSlotCount()
+	hash, ok := parseOpenAISessionHash(sessionHash)
+	if slots <= 0 || !ok {
+		return sessionHash
+	}
+	return fmt.Sprintf("pool:%d", hash%uint64(slots))
+}
+
+// resolveOpenAIUpstreamSessionPoolPlacement 按账号的并发会话数把客户端会话映射
+// 到固定的上游会话槽 + 会话内线程槽。threadSlot=0 是 root 线程，其余是子线程。
+func resolveOpenAIUpstreamSessionPoolPlacement(account *Account, pool *openAIUpstreamSessionPool) (sessionSlot, threadSlot uint64, ok bool) {
+	if account == nil || pool == nil {
+		return 0, 0, false
+	}
+	slots := account.OpenAISessionSlotCount()
+	if slots <= 0 {
+		return 0, 0, false
+	}
+	sessionSlot = pool.hash % uint64(slots)
+	// 会话槽取低位，线程槽取高位，两者互不相关：同一个会话桶里既要有 root
+	// 线程，也要有子线程，形状才正常。
+	threadSlot = (pool.hash >> 32) % uint64(codexSubagentThreadsPerSession)
+	return sessionSlot, threadSlot, true
+}
 
 // codexFingerprintIDsContextKey 是暂存在 gin context 的收敛 ID 集合键。
 // 由 Forward（非透传）或 forwardOpenAIPassthrough（透传）解析后写入，请求
@@ -278,6 +360,25 @@ func resolveConvergedSessionID(seed string) string {
 	return deriveStableUUIDv4("sub2api:codex-session-id:v2:" + seed)
 }
 
+// resolveConvergedPoolSessionID 返回会话池中第 slot 个上游会话的稳定 ID。
+// 账号配置并发会话数 N 后，上游最多只能看到 N 个 session。
+func resolveConvergedPoolSessionID(seed string, slot uint64) string {
+	if seed == "" {
+		return ""
+	}
+	return deriveStableUUIDv4(fmt.Sprintf("sub2api:codex-session-pool:v1:%s:%d", seed, slot))
+}
+
+// resolveConvergedPoolThreadID 返回会话池中某个会话的第 threadSlot 个子线程。
+// 每个会话固定 1 个 root（thread_id 等于 session_id）+ N-1 个子线程，与真实
+// Codex 的单会话线程上限一致。
+func resolveConvergedPoolThreadID(seed string, sessionSlot, threadSlot uint64) string {
+	if seed == "" {
+		return ""
+	}
+	return deriveStableUUIDv4(fmt.Sprintf("sub2api:codex-thread-pool:v1:%s:%d:%d", seed, sessionSlot, threadSlot))
+}
+
 // resolveConvergedThreadID 按客户端原始 session-id 确定性派生 thread_id。
 // 每个真实 Codex 会话（不同客户端启动实例）获得一个独立线程，
 // 模拟正常用户 spawn 子代理或开多窗口的模式。
@@ -326,6 +427,13 @@ type codexFingerprintIDs struct {
 // 返回 nil 表示 off 模式，不需要改写。
 // 注意：包含随机生成的 turn_id，调用方必须只调用一次并共享结果给头改写和体改写。
 func resolveCodexFingerprintIDs(account *Account, clientSessionID string, mode codexFingerprintMode) *codexFingerprintIDs {
+	return resolveCodexFingerprintIDsWithPool(account, clientSessionID, mode, nil)
+}
+
+// resolveCodexFingerprintIDsWithPool 在 resolveCodexFingerprintIDs 的基础上接受
+// 请求级会话池输入。pool 非空且账号配置了并发会话数时，subagent 模式会把所有
+// 客户端会话收敛到固定数量的上游会话，每个会话内再分摊到固定线程槽。
+func resolveCodexFingerprintIDsWithPool(account *Account, clientSessionID string, mode codexFingerprintMode, pool *openAIUpstreamSessionPool) *codexFingerprintIDs {
 	if account == nil || mode == codexFingerprintOff {
 		return nil
 	}
@@ -374,8 +482,29 @@ func resolveCodexFingerprintIDs(account *Account, clientSessionID string, mode c
 		//   - session/session.rs:1007 "session_id is equal to the root thread's ID"
 		//   - config/mod.rs:282 单会话并发线程上限 4（含 root，故兄弟至多 3 个）
 		//   - responses_metadata.rs:485 root 不带 x-openai-subagent，thread_source 为 user
-		ids.sessionID = resolveConvergedSessionIDForClient(seed, clientSessionID)
 		ids.turnID = uuid.Must(uuid.NewV7()).String()
+		if sessionSlot, threadSlot, pooled := resolveOpenAIUpstreamSessionPoolPlacement(account, pool); pooled {
+			// 账号配置了并发会话数：上游可见的 session 数固定为该值，每个 session
+			// 内再按固定线程槽摊开（1 root + N-1 子线程）。这样无论客户端会话
+			// 有多少，上游看到的形状始终是「N 个会话 × 每会话不超过 4 个线程」。
+			ids.sessionID = resolveConvergedPoolSessionID(seed, sessionSlot)
+			if ids.sessionID == "" {
+				return nil
+			}
+			if threadSlot == 0 {
+				ids.isRootTurn = true
+				ids.threadID = ids.sessionID
+				ids.threadSource = openAICodexThreadSourceUser
+			} else {
+				ids.parentThreadID = ids.sessionID
+				ids.threadID = resolveConvergedPoolThreadID(seed, sessionSlot, threadSlot)
+				ids.subagentKind = openAICodexSubagentKindThreadSpawn
+				ids.threadSource = openAICodexThreadSourceSubagent
+			}
+			ids.windowID = codexWindowID(ids.threadID, ids.windowNumber)
+			return ids
+		}
+		ids.sessionID = resolveConvergedSessionIDForClient(seed, clientSessionID)
 		// 只有客户端真实声明过会话才算该会话的 root turn：客户端自己会复用同一
 		// session 连发多个 turn，与真实 CLI 一致。
 		//
@@ -538,6 +667,16 @@ func resolveClientFingerprintSessionID(clientHeaders http.Header, body []byte) s
 // resolveCodexFingerprintIDsFromRequestWithBody 在解析收敛 ID 的同时按请求体推导
 // 上下文窗口序号；body 为 nil 时退化为仅看头。
 func resolveCodexFingerprintIDsFromRequestWithBody(account *Account, clientHeaders http.Header, body []byte) *codexFingerprintIDs {
+	return resolveCodexFingerprintIDsFromRequestWithBodyAndPool(account, clientHeaders, body, nil)
+}
+
+// resolveCodexFingerprintIDsFromGin 读取准入阶段暂存的会话池哈希，供 HTTP 与
+// WS 的指纹解析使用。会话池哈希与并发闸门的 scope 同源。
+func resolveCodexFingerprintIDsFromGin(c *gin.Context, account *Account, clientHeaders http.Header, body []byte) *codexFingerprintIDs {
+	return resolveCodexFingerprintIDsFromRequestWithBodyAndPool(account, clientHeaders, body, stagedOpenAIUpstreamSessionPool(c))
+}
+
+func resolveCodexFingerprintIDsFromRequestWithBodyAndPool(account *Account, clientHeaders http.Header, body []byte, pool *openAIUpstreamSessionPool) *codexFingerprintIDs {
 	if account == nil {
 		return nil
 	}
@@ -546,7 +685,14 @@ func resolveCodexFingerprintIDsFromRequestWithBody(account *Account, clientHeade
 		return nil
 	}
 	clientSessionID := resolveClientFingerprintSessionID(clientHeaders, body)
-	ids := resolveCodexFingerprintIDs(account, clientSessionID, mode)
+	// 未经过会话闸门的路径（如 chat/completions 兼容入口）用客户端会话身份
+	// 自行分桶，保证这些入口的上游会话数同样受配置约束。
+	if pool == nil {
+		if hash, ok := parseOpenAISessionHash(clientSessionID); ok {
+			pool = &openAIUpstreamSessionPool{hash: hash}
+		}
+	}
+	ids := resolveCodexFingerprintIDsWithPool(account, clientSessionID, mode, pool)
 	if ids != nil {
 		ids.windowNumber = resolveCodexWindowNumber(clientHeaders, body)
 		ids.windowID = codexWindowID(ids.threadID, ids.windowNumber)
@@ -736,7 +882,37 @@ func applyCodexFingerprintToClientMetadataMap(existing map[string]any, ids *code
 		}
 	}
 	rewriteClientMetadataEmbeddedTurnMetadata(existing, fields)
+	pruneCodexClientMetadataKeys(existing)
 	return true
+}
+
+// codexClientMetadataKeys 是真实 Codex 会写进 client_metadata 的键集合。
+// 依据 codex-rs responses_metadata.rs 的 client_metadata()：安装标识、session/
+// thread/turn/window 四元组、子代理字段，以及 WS 专用的 responses-lite 标记与
+// 流请求开始时间；x-codex-turn-state 是本网关打票探针回传的会话状态。
+// 其它 agent 随手塞进来的键（版本号、IDE 名、自定义标签）会因此不再出站。
+var codexClientMetadataKeys = map[string]struct{}{
+	"x-codex-installation-id":            {},
+	"session_id":                         {},
+	"thread_id":                          {},
+	"turn_id":                            {},
+	"x-codex-window-id":                  {},
+	"x-codex-turn-metadata":              {},
+	"x-openai-subagent":                  {},
+	"x-codex-parent-thread-id":           {},
+	"parent_turn_id":                     {},
+	"root_turn_id":                       {},
+	"x-codex-turn-state":                 {},
+	"x-codex-ws-stream-request-start-ms": {},
+	"ws_request_header_x_openai_internal_codex_responses_lite": {},
+}
+
+func pruneCodexClientMetadataKeys(metadata map[string]any) {
+	for key := range metadata {
+		if _, ok := codexClientMetadataKeys[key]; !ok {
+			delete(metadata, key)
+		}
+	}
 }
 
 func captureCodexFingerprintOriginalBodySessionID(ids *codexFingerprintIDs, clientMetadata any) {

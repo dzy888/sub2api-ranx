@@ -1020,7 +1020,7 @@ export default {
     proxySessionMaxConcurrencyHint: '同一会话最多同时跑多少路，超出排队。上游按会话计路由配额（实测约 26），设在这里可以避免撞限流后的重试退避；留空为不限。',
     proxySessionMaxConcurrencyOff: '不限',
     proxySessionSlotCount: '并发会话数',
-    proxySessionSlotCountHint: '预期同时存在的会话数量，填写后账号总并发自动按「会话数 × 单会话上限」推导。手动填写账号并发时以手填为准。',
+    proxySessionSlotCountHint: '预期同时存在的会话数量。填写后上游最多只看得到这么多个 session（指纹收敛模式下客户端会话会被分桶到这些固定会话），账号总并发同时按「会话数 × 单会话上限」推导。手动填写账号并发时以手填为准。',
     proxySessionBudgetPreview: '账号总并发将自动设为 {budget}',
     proxyGroup: '账号代理组（从 IP 管理选择）',
     proxyRequestHint: '适用于普通 OpenAI OAuth 和 BPS。仅使用所选代理，优先分配当前账号在途请求最少的出口，同会话可分散；账号总并发上限不变，不可用时不会直连。授权与维护使用组内首个有效代理。',
