@@ -742,6 +742,9 @@ func applyCodexFingerprintClientMetadata(reqBody map[string]any, ids *codexFinge
 	if applyCodexFingerprintPromptCacheKey(reqBody, ids) {
 		modified = true
 	}
+	if ids.mode == codexFingerprintMock && pruneCodexRequestBodyKeys(reqBody) {
+		modified = true
+	}
 	return modified
 }
 
@@ -868,6 +871,61 @@ func shouldRewriteCodexFingerprintPromptCacheKey(ids *codexFingerprintIDs, promp
 	return promptCacheKey == ids.originalBodySessionID
 }
 
+// codexRequestBodyKeys 是收敛模式下允许出站的请求体顶层字段。
+//
+// mock 会话要把客户端流量洗成 Codex 的形状：Codex 的 ResponsesApiRequest
+// （codex-rs codex-api/src/common.rs）只有 model/input/tools/tool_choice/
+// parallel_tool_calls/reasoning/store/stream/stream_options/include/service_tier/
+// prompt_cache_key/prompt_cache_options/text/client_metadata/access_programs/
+// request_country。另外保留网关各兼容层实际读写的 instructions、对话续接字段
+// 和少量常规 Responses 参数；其余客户端自造字段（agent 名、IDE、追踪标签）删除。
+var codexRequestBodyKeys = map[string]struct{}{
+	"model": {}, "input": {}, "tools": {}, "tool_choice": {}, "parallel_tool_calls": {},
+	"reasoning": {}, "store": {}, "stream": {}, "stream_options": {}, "include": {},
+	"service_tier": {}, "prompt_cache_key": {}, "prompt_cache_options": {}, "text": {},
+	"client_metadata": {}, "access_programs": {}, "request_country": {},
+	"instructions": {}, "previous_response_id": {}, "conversation": {}, "generate": {},
+	"background": {}, "max_output_tokens": {},
+	// 采样参数不是 Codex 的标识特征，但会影响输出；兼容入口（Chat Completions
+	// 转 Responses）会带出来，保留以免清洗改变生成结果。
+	"temperature": {}, "top_p": {}, "top_k": {}, "seed": {}, "stop": {}, "user": {},
+	"presence_penalty": {}, "frequency_penalty": {}, "reasoning_effort": {}, "response_format": {},
+	"prompt": {}, "truncation": {}, "max_tool_calls": {}, "modalities": {},
+}
+
+func pruneCodexRequestBodyKeys(body map[string]any) bool {
+	removed := false
+	for key := range body {
+		if _, ok := codexRequestBodyKeys[key]; !ok {
+			delete(body, key)
+			removed = true
+		}
+	}
+	return removed
+}
+
+// pruneCodexRequestBodyKeysRaw 是 map 版的字节实现，供透传热路径使用。
+func pruneCodexRequestBodyKeysRaw(body []byte) ([]byte, bool, error) {
+	root := gjson.ParseBytes(body)
+	if !root.IsObject() {
+		return body, false, nil
+	}
+	next := body
+	removed := false
+	for key := range root.Map() {
+		if _, ok := codexRequestBodyKeys[key]; ok {
+			continue
+		}
+		var err error
+		next, err = sjson.DeleteBytes(next, key)
+		if err != nil {
+			return body, false, fmt.Errorf("prune client request field %q: %w", key, err)
+		}
+		removed = true
+	}
+	return next, removed, nil
+}
+
 func applyCodexFingerprintPromptCacheKey(reqBody map[string]any, ids *codexFingerprintIDs) bool {
 	if reqBody == nil || ids == nil || ids.sessionID == "" {
 		return false
@@ -950,6 +1008,16 @@ func applyCodexFingerprintClientMetadataRaw(body []byte, ids *codexFingerprintID
 		}
 		next = rewritten
 		modified = true
+	}
+	if ids.mode == codexFingerprintMock {
+		pruned, changed, pruneErr := pruneCodexRequestBodyKeysRaw(next)
+		if pruneErr != nil {
+			return body, false, pruneErr
+		}
+		if changed {
+			next = pruned
+			modified = true
+		}
 	}
 	return next, modified, nil
 }

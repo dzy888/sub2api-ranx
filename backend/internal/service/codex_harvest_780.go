@@ -205,6 +205,11 @@ func (s *OpenAIGatewayService) requestCodex780Shot(ctx context.Context, account 
 	// Share the canonical client identity and model version floor with state
 	// probes instead of pinning harvest traffic to a separate UA/version.
 	applyOpenAICodexTicketHarvestIdentity(req.Header, model)
+	// 与 lite 探针一致：设备段跟随账号，线程等于会话。
+	applyCodexAccountDeviceIdentity(req.Header, account)
+	req.Header.Set("thread-id", session)
+	req.Header.Set("x-client-request-id", session)
+	req.Header.Set("x-codex-window-id", session+":0")
 	if err = resolveAndSetOpenAIChatGPTAccountHeaders(ctx, s.accountRepo, req.Header, account); err != nil {
 		out.Err = errors.New("account identity unavailable")
 		return

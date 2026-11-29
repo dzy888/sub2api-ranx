@@ -336,8 +336,14 @@ func (s *OpenAIGatewayService) fireOpenAICodexStateShot(ctx context.Context, acc
 		return openAICodexStateShot{}, err
 	}
 	applyOpenAICodexTicketHarvestIdentity(headers, model)
+	applyCodexAccountDeviceIdentity(headers, account)
 	if session := convergedProbeSessionID(account); session != "" {
+		// 收敛时探针是某个 mock 会话里的普通 root turn，不再是无线程的裸 session。
 		headers.Set("session_id", session)
+		headers.Set("session-id", session)
+		headers.Set("thread-id", session)
+		headers.Set("x-client-request-id", session)
+		headers.Set("x-codex-window-id", session+":0")
 	}
 	return fireOpenAICodexStateShotRequest(ctx, headers, model, turnState, cookie, func(req *http.Request) (*http.Response, error) {
 		return s.httpUpstream.Do(req, proxy, account.ID, account.Concurrency)

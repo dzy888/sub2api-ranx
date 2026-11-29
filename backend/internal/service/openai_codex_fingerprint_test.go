@@ -1235,3 +1235,53 @@ func TestOpenAIWSConnScopeFollowsOutboundBucket(t *testing.T) {
 	empty, _ := gin.CreateTestContext(httptest.NewRecorder())
 	require.Equal(t, "thread-scope", openAIWSConnScope(empty, account, "thread-scope"))
 }
+
+func TestMockFingerprintPrunesClientRequestFields(t *testing.T) {
+	account := newTestOAuthAccount(4600, map[string]any{codexFingerprintModeExtraKey: "mock"})
+	ids := resolveCodexFingerprintIDs(account, "conversation-a", codexFingerprintMock)
+	require.NotNil(t, ids)
+
+	body := map[string]any{
+		"model":                "gpt-5.4",
+		"input":                []any{},
+		"stream":               true,
+		"client_metadata":      map[string]any{"session_id": "s"},
+		"previous_response_id": "resp_1",
+		"cursor_version":       "0.48.0",
+		"agent":                "cursor",
+		"traceparent":          "00-abc-def-01",
+	}
+	require.True(t, applyCodexFingerprintClientMetadata(body, ids))
+	for _, kept := range []string{"model", "input", "stream", "client_metadata", "previous_response_id"} {
+		require.Contains(t, body, kept)
+	}
+	for _, dropped := range []string{"cursor_version", "agent", "traceparent"} {
+		require.NotContains(t, body, dropped, "第三方 agent 字段必须洗掉: %s", dropped)
+	}
+
+	// 非 mock 模式保持原有字段集合（只改 client_metadata）。
+	device := newTestOAuthAccount(4601, map[string]any{codexFingerprintModeExtraKey: "device"})
+	deviceIDs := resolveCodexFingerprintIDs(device, "conversation-a", codexFingerprintDevice)
+	require.NotNil(t, deviceIDs)
+	deviceBody := map[string]any{"model": "gpt-5.4", "cursor_version": "0.48.0"}
+	applyCodexFingerprintClientMetadata(deviceBody, deviceIDs)
+	require.Contains(t, deviceBody, "cursor_version")
+}
+
+func TestMockFingerprintRawPruneMatchesMap(t *testing.T) {
+	account := newTestOAuthAccount(4602, map[string]any{codexFingerprintModeExtraKey: "mock"})
+	ids := resolveCodexFingerprintIDs(account, "conversation-a", codexFingerprintMock)
+	require.NotNil(t, ids)
+	body := []byte(`{"model":"gpt-5.4","stream":true,"input":[],"agent":"cursor","x_trace":"1"}`)
+	out, changed, err := applyCodexFingerprintClientMetadataRaw(body, ids)
+	require.NoError(t, err)
+	require.True(t, changed)
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(out, &decoded))
+	require.Equal(t, "gpt-5.4", decoded["model"])
+	require.NotContains(t, decoded, "agent")
+	require.NotContains(t, decoded, "x_trace")
+	metadata := decoded["client_metadata"].(map[string]any)
+	require.Equal(t, ids.sessionID, metadata["session_id"])
+	require.Equal(t, ids.sessionID, decoded["prompt_cache_key"])
+}

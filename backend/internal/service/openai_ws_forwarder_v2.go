@@ -122,7 +122,11 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	// 完成；本函数也会被 ingress 复用，这里再 stage 一次可覆盖上一轮残留到本轮
 	// 的旧 ID（同一连接上的后续 turn 必须拿到新的 turn_id）。
 	stageWSFingerprintIDs(c, account, reqBody)
-	applyStagedCodexFingerprintClientMetadata(c, account, payload)
+	// 打票绑定（harvest）时握手头用票面 session，体侧保持客户端原样，与 HTTP
+	// 路径一致；普通流量才把收敛身份写进 client_metadata。
+	if s.harvestPinnedSessionForModel(ctx, account, mappedModel) == "" {
+		applyStagedCodexFingerprintClientMetadata(c, account, payload)
+	}
 	previousResponseID := openAIWSPayloadString(payload, "previous_response_id")
 	previousResponseIDKind := ClassifyOpenAIPreviousResponseIDKind(previousResponseID)
 	promptCacheKey := strings.TrimSpace(clientPromptCacheKey)
