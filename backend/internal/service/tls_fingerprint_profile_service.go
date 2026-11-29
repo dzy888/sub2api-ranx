@@ -270,3 +270,16 @@ func (s *OpenAIGatewayService) resolveTLSFingerprintProfile(account *Account) *t
 	}
 	return s.tlsFPProfileService.ResolveTLSProfile(account)
 }
+
+// resolveTLSFingerprintWSProfile 返回 WS 握手使用的 profile：ALPN 去掉 h2。
+// WebSocket Upgrade 走 HTTP/1.1（coder/websocket 不支持 RFC 8441），h2 ALPN
+// 会让握手失败；其余参数沿用账号的指纹。
+func (s *OpenAIGatewayService) resolveTLSFingerprintWSProfile(account *Account) *tlsfingerprint.Profile {
+	profile := s.resolveTLSFingerprintProfile(account)
+	if profile == nil {
+		return nil
+	}
+	clone := *profile
+	clone.ALPNProtocols = nil
+	return &clone
+}

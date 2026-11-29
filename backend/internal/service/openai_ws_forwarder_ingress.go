@@ -1736,7 +1736,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		Account:    account,
 		WSURL:      wsURL,
 		Headers:    wsHeaders,
-		TLSProfile: s.resolveTLSFingerprintProfile(account),
+		TLSProfile: s.resolveTLSFingerprintWSProfile(account),
 		HeadersFactory: func(factoryCtx context.Context, headers http.Header) (http.Header, error) {
 			latest, err := s.admitOpenAITurnForGroup(factoryCtx, groupID, enforceGroup, account, firstRoutingFields[0].String(), firstPayload.payloadRaw)
 			if err != nil {

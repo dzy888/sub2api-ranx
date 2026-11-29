@@ -372,36 +372,11 @@ func newOpenAIWSTransport(profile *tlsfingerprint.Profile, parsedProxyURL *url.U
 			}
 		}
 	}
-	if wsProfileSupportsHTTP2(profile) && !proxyIsHTTPS(parsedProxyURL) {
-		// http.Transport 在自定义 DialTLSContext 下不会升级 HTTP/2，用 http2.Transport。
-		h2 := &http2.Transport{
-			ReadIdleTimeout: 30 * time.Second,
-			PingTimeout:     15 * time.Second,
-			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-				return transport.DialTLSContext(ctx, network, addr)
-			},
-		}
-		return h2, nil
-	}
+	// WS 握手是 HTTP/1.1 Upgrade，even with h2 ALPN coder/websocket 也不支持 extended
+	// CONNECT；所以 WS 一律用 HTTP/1.1（ALPN 由 WS 档的 profile 决定，不带 h2）。
 	transport.ForceAttemptHTTP2 = false
 	transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
 	return transport, nil
-}
-
-func proxyIsHTTPS(proxyURL *url.URL) bool {
-	return proxyURL != nil && strings.EqualFold(proxyURL.Scheme, "https")
-}
-
-func wsProfileSupportsHTTP2(profile *tlsfingerprint.Profile) bool {
-	if profile == nil {
-		return false
-	}
-	for _, alpn := range profile.ALPNProtocols {
-		if strings.EqualFold(strings.TrimSpace(alpn), "h2") {
-			return true
-		}
-	}
-	return false
 }
 
 func (d *coderOpenAIWSClientDialer) cleanupProxyClientsLocked(nowUnixNano int64) {
