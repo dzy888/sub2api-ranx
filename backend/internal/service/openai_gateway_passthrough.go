@@ -228,13 +228,13 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			// Unmarshal），出站头改写由请求构造器读取 context 中的同一份 IDs 完成
 			// （turn_id 等随机字段两侧必须一致）。
 			//
-			// legacy compact 的体形态不同，跳过体改写，但出站头同样要收敛。
+			// compact 的体侧同样要收敛，避免体与头两套会话。
 			var clientHeaders http.Header
 			if c != nil && c.Request != nil {
 				clientHeaders = c.Request.Header
 			}
 			fpIDs := resolveCodexFingerprintIDsFromGin(c, account, clientHeaders, body)
-			if fpIDs != nil && !isOpenAIResponsesCompactPath(c) {
+			if fpIDs != nil {
 				fpBody, fpChanged, fpErr := applyCodexFingerprintClientMetadataRaw(body, fpIDs)
 				if fpErr != nil {
 					return nil, fpErr

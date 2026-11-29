@@ -969,6 +969,8 @@ var codexRequestBodyKeys = map[string]struct{}{
 	"service_tier": {}, "prompt_cache_key": {}, "prompt_cache_options": {}, "text": {},
 	"client_metadata": {}, "access_programs": {}, "request_country": {},
 	"instructions": {}, "previous_response_id": {}, "conversation": {}, "generate": {},
+	// 旧版 ingress 字段：透传路径的兼容归一化在指纹之后才跑，先保留。
+	"messages": {}, "commands": {},
 	"background": {}, "max_output_tokens": {},
 	// 采样参数不是 Codex 的标识特征，但会影响输出；兼容入口（Chat Completions
 	// 转 Responses）会带出来，保留以免清洗改变生成结果。

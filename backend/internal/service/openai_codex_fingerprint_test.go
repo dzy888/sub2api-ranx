@@ -1271,9 +1271,10 @@ func TestMockFingerprintPrunesClientRequestFields(t *testing.T) {
 		"cursor_version":       "0.48.0",
 		"agent":                "cursor",
 		"traceparent":          "00-abc-def-01",
+		"messages":             []any{},
 	}
 	require.True(t, applyCodexFingerprintClientMetadata(body, ids))
-	for _, kept := range []string{"model", "input", "stream", "client_metadata", "previous_response_id"} {
+	for _, kept := range []string{"model", "input", "stream", "client_metadata", "previous_response_id", "messages"} {
 		require.Contains(t, body, kept)
 	}
 	for _, dropped := range []string{"cursor_version", "agent", "traceparent"} {
