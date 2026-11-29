@@ -949,6 +949,19 @@ func (s *OpenAIGatewayService) buildOpenAIImagesRequest(
 	if customUA != "" {
 		req.Header.Set("User-Agent", customUA)
 	}
+	// 图片也是上游可见的 OAuth 请求：与 /responses 同一套身份收口，
+	// 不让客户端 UA / 原会话透出去。
+	if account.UsesOpenAICodexProtocol() {
+		ensureCodexIdentityHeaders(req.Header)
+		enforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(account))
+		applyCodexAccountDeviceIdentity(req.Header, account)
+		if ids := resolveCodexFingerprintIDsFromGin(c, account, c.Request.Header, body); ids != nil {
+			applyCodexFingerprintHeaders(req.Header, ids)
+			applyCodexOutboundEnvelope(req.Header)
+			dropNonCodexConvergedHeaders(req.Header, account)
+			req.Header.Del("conversation_id")
+		}
+	}
 	if strings.TrimSpace(contentType) != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
