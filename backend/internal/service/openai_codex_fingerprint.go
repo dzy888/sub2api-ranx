@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/cespare/xxhash/v2"
@@ -77,27 +76,25 @@ func OpenAIUpstreamSessionScope(account *Account, sessionHash string) string {
 	}
 	slots := account.OpenAISessionSlotCount()
 	hash, ok := parseOpenAISessionHash(sessionHash)
-	if slots <= 0 || !ok {
+	// 只有 mock 模式才会把出站会话分桶；其它模式下 session_id 仍按客户端透传，
+	// 闸门也就不能提前合并，否则出站会话和闸门计数会各说各话。
+	if slots <= 0 || !ok || account.GetCodexFingerprintMode() != codexFingerprintMock {
 		return sessionHash
 	}
 	return fmt.Sprintf("pool:%d", hash%uint64(slots))
 }
 
-// resolveOpenAIUpstreamSessionPoolPlacement 按账号的并发会话数把客户端会话映射
-// 到固定的上游会话槽 + 会话内线程槽。threadSlot=0 是 root 线程，其余是子线程。
-func resolveOpenAIUpstreamSessionPoolPlacement(account *Account, pool *openAIUpstreamSessionPool) (sessionSlot, threadSlot uint64, ok bool) {
+// resolveOpenAIUpstreamSessionPoolSlot 按账号配置的会话数把客户端会话映射到固定的
+// mock 会话槽。未配置会话数时返回 false，调用方退回按客户端会话派生。
+func resolveOpenAIUpstreamSessionPoolSlot(account *Account, pool *openAIUpstreamSessionPool) (uint64, bool) {
 	if account == nil || pool == nil {
-		return 0, 0, false
+		return 0, false
 	}
 	slots := account.OpenAISessionSlotCount()
 	if slots <= 0 {
-		return 0, 0, false
+		return 0, false
 	}
-	sessionSlot = pool.hash % uint64(slots)
-	// 会话槽取低位，线程槽取高位，两者互不相关：同一个会话桶里既要有 root
-	// 线程，也要有子线程，形状才正常。
-	threadSlot = (pool.hash >> 32) % uint64(codexSubagentThreadsPerSession)
-	return sessionSlot, threadSlot, true
+	return pool.hash % uint64(slots), true
 }
 
 // codexFingerprintIDsContextKey 是暂存在 gin context 的收敛 ID 集合键。
@@ -156,30 +153,22 @@ const (
 	codexFingerprintDevice codexFingerprintMode = "device"
 	// codexFingerprintSession 收敛 installation_id + session_id，
 	// thread_id 按客户端原始 session-id 确定性派生（每个真实 Codex 会话一个独立线程）。
-	// 上游看到 1 台设备 + 1 会话 + N 线程，最接近正常用户 spawn 子代理的模式。
+	// 上游看到 1 台设备 + 1 会话 + N 线程。
 	codexFingerprintSession codexFingerprintMode = "session"
 	// codexFingerprintFull 收敛所有标识：installation_id + session_id + thread_id。
 	// 上游看到 1 台设备 + 1 会话 + 1 线程，最激进。
 	codexFingerprintFull codexFingerprintMode = "full"
-	// codexFingerprintSubagent 把账号上所有流量收进同一个会话：
-	// installation_id 与 session_id 收敛为账号级恒定值，每个客户端会话派生成一个
-	// 子线程（thread_id），并按 Codex 的子代理形态标注
-	// x-openai-subagent: collab_spawn / x-codex-parent-thread-id: <根线程>，
-	// 以及在 turn metadata 中声明 thread_source=subagent、subagent_kind=thread_spawn。
-	// 上游看到的是 1 台设备 + 1 会话 + N 个由同一会话派生的子线程——这正是真实
-	// Codex 用户并发开子代理的形状，几十个并发请求因此不会被当作多个独立会话。
-	codexFingerprintSubagent codexFingerprintMode = "subagent"
+	// codexFingerprintMock 把账号上的全部客户端流量 mock 成固定数量的普通会话：
+	// installation_id / session_id / thread_id 全部由账号种子确定性派生，上游只看到
+	// 「1 台设备 + 配置的会话数」。每个会话只有一个 root 线程（thread_id = session_id，
+	// thread_source=user），不模拟子代理。
+	//
+	// 会话数取自 openai_session_slot_count：所有客户端会话按会话哈希分桶到固定的
+	// N 个 mock 会话，客户端原来有多少会话、什么客户端，上游都看不出来。
+	codexFingerprintMock codexFingerprintMode = "mock"
 )
 
 const (
-	// codexSubagentThreadsPerSession 对齐真实 Codex 的单会话子代理并发上限：
-	// codex-rs 的 DEFAULT_MULTI_AGENT_V2_MAX_CONCURRENT_THREADS_PER_SESSION = 4
-	// （旧版 agent_max_threads = 6）。会话下超过这个数量的并发线程是异常特征。
-	codexSubagentThreadsPerSession = 4
-	// codexLegacyThreadsPerSession 是 V1 时代的单会话线程上限
-	// （codex-rs config/mod.rs:281 DEFAULT_AGENT_MAX_THREADS = 6）。源码里两档
-	// 都合法，兜底会话按较宽的 V1 形状摊开以容纳无会话身份的批量并发。
-	codexLegacyThreadsPerSession = 6
 	codexFingerprintModeExtraKey = "codex_fingerprint_mode"
 	codexFingerprintSeedExtraKey = "codex_fingerprint_seed"
 )
@@ -215,9 +204,13 @@ func codexFingerprintModeFromExtra(extra map[string]any) codexFingerprintMode {
 		return codexFingerprintOff
 	}
 	raw, _ := extra[codexFingerprintModeExtraKey].(string)
-	switch codexFingerprintMode(strings.TrimSpace(raw)) {
-	case codexFingerprintOff, codexFingerprintDevice, codexFingerprintSession, codexFingerprintFull, codexFingerprintSubagent:
-		return codexFingerprintMode(strings.TrimSpace(raw))
+	switch value := codexFingerprintMode(strings.TrimSpace(raw)); value {
+	case codexFingerprintOff, codexFingerprintDevice, codexFingerprintSession, codexFingerprintFull, codexFingerprintMock:
+		return value
+	case "subagent":
+		// 旧值：早期版本把 mock 会话建模成「单会话 + 并发子代理」。语义已改为
+		// 普通 mock 会话，存量账号无需迁移。
+		return codexFingerprintMock
 	default:
 		return codexFingerprintOff
 	}
@@ -225,7 +218,7 @@ func codexFingerprintModeFromExtra(extra map[string]any) codexFingerprintMode {
 
 func codexFingerprintModeRequiresSeed(mode codexFingerprintMode) bool {
 	switch mode {
-	case codexFingerprintDevice, codexFingerprintSession, codexFingerprintFull, codexFingerprintSubagent:
+	case codexFingerprintDevice, codexFingerprintSession, codexFingerprintFull, codexFingerprintMock:
 		return true
 	default:
 		return false
@@ -294,7 +287,7 @@ func ShouldEnsureCodexFingerprintSeedForExtraUpdates(updates map[string]any) boo
 // GetCodexFingerprintMode 从账号 extra JSON 读取指纹收敛模式。
 //
 // **收敛是显式 opt-in**：未设置、空值或非法值一律按 off 处理，只有管理员
-// 明确配置 device / session / full 才收敛。
+// 明确配置 device / session / full / mock 才收敛。
 //
 // 历史：v0.1.175（#5553）把缺省值当作 session，导致升级后存量 OAuth 账号
 // （普遍没有这个 extra 键）的每个非透传请求都被静默改写 installation /
@@ -369,16 +362,6 @@ func resolveConvergedPoolSessionID(seed string, slot uint64) string {
 	return deriveStableUUIDv4(fmt.Sprintf("sub2api:codex-session-pool:v1:%s:%d", seed, slot))
 }
 
-// resolveConvergedPoolThreadID 返回会话池中某个会话的第 threadSlot 个子线程。
-// 每个会话固定 1 个 root（thread_id 等于 session_id）+ N-1 个子线程，与真实
-// Codex 的单会话线程上限一致。
-func resolveConvergedPoolThreadID(seed string, sessionSlot, threadSlot uint64) string {
-	if seed == "" {
-		return ""
-	}
-	return deriveStableUUIDv4(fmt.Sprintf("sub2api:codex-thread-pool:v1:%s:%d:%d", seed, sessionSlot, threadSlot))
-}
-
 // resolveConvergedThreadID 按客户端原始 session-id 确定性派生 thread_id。
 // 每个真实 Codex 会话（不同客户端启动实例）获得一个独立线程，
 // 模拟正常用户 spawn 子代理或开多窗口的模式。
@@ -410,7 +393,7 @@ type codexFingerprintIDs struct {
 	// messagesBridge 记录客户端原始 prompt_cache_key 是否属于 anthropic-* 兼容入口。
 	// transform 会先删掉该字段，事后无法再判定，只能在解析阶段记下来。
 	messagesBridge bool
-	// subagent 模式专用：本会话的根线程与派生形态。
+	// mock 模式下始终是 root turn；subagent* 三个字段留给旧值兼容与头部清理。
 	parentThreadID string
 	subagentKind   string
 	threadSource   string
@@ -431,8 +414,8 @@ func resolveCodexFingerprintIDs(account *Account, clientSessionID string, mode c
 }
 
 // resolveCodexFingerprintIDsWithPool 在 resolveCodexFingerprintIDs 的基础上接受
-// 请求级会话池输入。pool 非空且账号配置了并发会话数时，subagent 模式会把所有
-// 客户端会话收敛到固定数量的上游会话，每个会话内再分摊到固定线程槽。
+// 请求级会话池输入。pool 非空且账号配置了并发会话数时，mock 模式会把所有
+// 客户端会话收敛到固定数量的上游会话，每个会话只有一条 root 线程。
 func resolveCodexFingerprintIDsWithPool(account *Account, clientSessionID string, mode codexFingerprintMode, pool *openAIUpstreamSessionPool) *codexFingerprintIDs {
 	if account == nil || mode == codexFingerprintOff {
 		return nil
@@ -474,53 +457,30 @@ func resolveCodexFingerprintIDsWithPool(account *Account, clientSessionID string
 		ids.windowID = codexWindowID(ids.threadID, ids.windowNumber)
 		return ids
 
-	case codexFingerprintSubagent:
-		// 每个客户端会话收敛成一个 session；root turn 的 thread_id 等于 session_id，
-		// 与该会话中并发的兄弟 turn 才另派生线程。
+	case codexFingerprintMock:
+		// mock 会话：所有客户端流量收敛到固定数量的普通上游会话。上游只看到
+		// 「1 台设备 + N 个会话」，每个会话只有一条 root 线程（thread_id 等于
+		// session_id，thread_source=user），不出现子代理标记。
 		//
 		// 依据 codex-rs：
 		//   - session/session.rs:1007 "session_id is equal to the root thread's ID"
-		//   - config/mod.rs:282 单会话并发线程上限 4（含 root，故兄弟至多 3 个）
-		//   - responses_metadata.rs:485 root 不带 x-openai-subagent，thread_source 为 user
-		ids.turnID = uuid.Must(uuid.NewV7()).String()
-		if sessionSlot, threadSlot, pooled := resolveOpenAIUpstreamSessionPoolPlacement(account, pool); pooled {
-			// 账号配置了并发会话数：上游可见的 session 数固定为该值，每个 session
-			// 内再按固定线程槽摊开（1 root + N-1 子线程）。这样无论客户端会话
-			// 有多少，上游看到的形状始终是「N 个会话 × 每会话不超过 4 个线程」。
-			ids.sessionID = resolveConvergedPoolSessionID(seed, sessionSlot)
-			if ids.sessionID == "" {
-				return nil
-			}
-			if threadSlot == 0 {
-				ids.isRootTurn = true
-				ids.threadID = ids.sessionID
-				ids.threadSource = openAICodexThreadSourceUser
-			} else {
-				ids.parentThreadID = ids.sessionID
-				ids.threadID = resolveConvergedPoolThreadID(seed, sessionSlot, threadSlot)
-				ids.subagentKind = openAICodexSubagentKindThreadSpawn
-				ids.threadSource = openAICodexThreadSourceSubagent
-			}
-			ids.windowID = codexWindowID(ids.threadID, ids.windowNumber)
-			return ids
-		}
-		ids.sessionID = resolveConvergedSessionIDForClient(seed, clientSessionID)
-		// 只有客户端真实声明过会话才算该会话的 root turn：客户端自己会复用同一
-		// session 连发多个 turn，与真实 CLI 一致。
+		//   - responses_metadata.rs:485 root turn 不带 x-openai-subagent
 		//
-		// 内容兜底会话虽然也有 session_id，但它代表的是「同一段对话」而不是一个
-		// 已协商好身份的客户端会话；若按 root 处理，该会话内所有并发会共用同一个
-		// thread_id，等于没有分流。因此兜底会话一律走兄弟线程槽位。
-		ids.isRootTurn = isRealClientFingerprintSession(clientSessionID)
-		if ids.isRootTurn {
-			ids.threadID = ids.sessionID
-			ids.threadSource = openAICodexThreadSourceUser
+		// 会话数来自 openai_session_slot_count：客户端会话按会话哈希分桶到固定的
+		// N 个 mock 会话；未配置时退回「每个客户端会话一个会话」，形状仍是普通
+		// root 线程，不会随并发数膨胀出线程。
+		ids.turnID = uuid.Must(uuid.NewV7()).String()
+		if sessionSlot, pooled := resolveOpenAIUpstreamSessionPoolSlot(account, pool); pooled {
+			ids.sessionID = resolveConvergedPoolSessionID(seed, sessionSlot)
 		} else {
-			ids.parentThreadID = ids.sessionID
-			ids.threadID = resolveConvergedSubagentThreadIDForSlot(seed, clientSessionID, nextCodexSubagentSlot())
-			ids.subagentKind = openAICodexSubagentKindThreadSpawn
-			ids.threadSource = openAICodexThreadSourceSubagent
+			ids.sessionID = resolveConvergedSessionIDForClient(seed, clientSessionID)
 		}
+		if ids.sessionID == "" {
+			return nil
+		}
+		ids.isRootTurn = true
+		ids.threadID = ids.sessionID
+		ids.threadSource = openAICodexThreadSourceUser
 		ids.windowID = codexWindowID(ids.threadID, ids.windowNumber)
 		return ids
 	}
@@ -562,67 +522,6 @@ func resolveCodexWindowNumber(clientHeaders http.Header, body []byte) uint64 {
 		}
 	}
 	return 0
-}
-
-// resolveConvergedRootThreadID 返回会话的根线程：子代理的 parent_thread_id。
-// 与 session_id 一样是账号级恒定值，让上游看到稳定的“父会话”。
-func resolveConvergedRootThreadID(seed string) string {
-	if seed == "" {
-		return ""
-	}
-	return deriveStableUUIDv4("sub2api:codex-root-thread-id:v1:" + seed)
-}
-
-// resolveConvergedSubagentThreadID 为每个客户端会话派生一个子线程。
-//
-// 有客户端身份时确定性派生，同一会话的后续 turn 落在同一线程。
-//
-// 没有身份时（网关自行合成的并发请求）不能用「每个请求一个新线程」：真实 Codex
-// 一个会话同时最多只有 codexSubagentThreadsPerSession 个线程（V2 默认 4，旧版 6，
-// 见 codex-rs DEFAULT_MULTI_AGENT_V2_MAX_CONCURRENT_THREADS_PER_SESSION），
-// 会话下冒出几十个线程本身就是异常特征。这里把并发请求均匀摊到固定的若干个子线程上，
-// 形状与该上限内正常 spawn 出来的子代理一致。
-func resolveConvergedSubagentThreadID(seed, clientSessionID string) string {
-	return resolveConvergedSubagentThreadIDForSlot(seed, clientSessionID, 0)
-}
-
-// codexSubagentSlot 返回本请求应落在的子线程槽位。
-// 无客户端身份时按进程内计数器轮转，使同一批并发在固定子线程集合上均匀分布，
-// 而不是每个请求各开一个新线程。
-var codexSubagentSlotCounter atomic.Uint64
-
-func nextCodexSubagentSlot() uint64 {
-	return codexSubagentSlotCounter.Add(1) - 1
-}
-
-// resolveConvergedSubagentThreadIDForSlot 与上者相同，但允许调用方指定槽位，
-// 供需要把同批并发摊到固定子线程集合的场景使用。
-func resolveConvergedSubagentThreadIDForSlot(seed, clientSessionID string, slot uint64) string {
-	if seed == "" {
-		return ""
-	}
-	// 有身份的会话每个客户端会话独占一个兄弟线程（每个真实 CLI 会话一个线程）。
-	if isRealClientFingerprintSession(clientSessionID) {
-		return deriveStableUUIDv4("sub2api:codex-subagent-thread-id:v1:" + seed + ":" + clientSessionID)
-	}
-	// 内容合成的兜底会话没有真实客户端身份，只有一条「会话」却要承接全部无头并发：
-	// 按 V1 的 6 线程形状摊开（root 占 1，兄弟 5 个），否则全部并发会压在同一批
-	// 3 个线程上，直接撞单会话路由配额。
-	//
-	// sessionID 必须进派生 key。slot 来自进程级轮转计数器，与会话无关；key 里不带
-	// session 时不同会话会落到同一批固定线程上，出现「一个 thread_id 横跨多个
-	// session_id」+「同一子线程挂在多个 parent_thread_id 下」的自相矛盾形状
-	// （真实 Codex 里 thread 不会跨 session，见 session/mod.rs:5577 的
-	// window_id = {thread_id}:{window_number}）。
-	return deriveStableUUIDv4(fmt.Sprintf("sub2api:codex-subagent-thread-slot:v1:%s:%s:%d",
-		seed, clientSessionID, slot%(codexLegacyThreadsPerSession-1)))
-}
-
-// isRealClientFingerprintSession 判断会话身份是否来自客户端声明的头。
-// 内容兜底身份统一带 content: 前缀（见 resolveClientFingerprintSessionID）。
-func isRealClientFingerprintSession(sessionID string) bool {
-	sessionID = strings.TrimSpace(sessionID)
-	return sessionID != "" && !strings.HasPrefix(sessionID, "content:")
 }
 
 // extractClientSessionID 从请求头中提取客户端原始的会话标识。
@@ -721,7 +620,7 @@ func applyCodexFingerprintHeaders(h http.Header, ids *codexFingerprintIDs) {
 		return
 	}
 
-	// session / full / subagent 模式：改写所有相关头
+	// session / full / mock 模式：改写所有相关头
 	h.Set("x-codex-window-id", ids.windowID)
 	h.Set("x-client-request-id", ids.threadID)
 	// 连字符形式和下划线形式都改写，保证一致
@@ -738,24 +637,11 @@ func applyCodexFingerprintHeaders(h http.Header, ids *codexFingerprintIDs) {
 		"window_number":           ids.windowNumber,
 		"turn_started_at_unix_ms": ids.turnStartedAtUnixMs,
 	}
-	if ids.mode == codexFingerprintSubagent {
-		// 只有兄弟 turn 才自称子代理：真实 Codex 的 root turn 不带
-		// x-openai-subagent 与 parent_thread-id，thread_source 是 user
-		// （responses_metadata.rs:485、tui/app_server_session.rs:2966）。
-		if !ids.isRootTurn {
-			h.Set(openAICodexSubagentHeader, openAICodexSubagentThreadSpawnValue)
-			if ids.parentThreadID != "" {
-				h.Set(openAICodexParentThreadIDHeader, ids.parentThreadID)
-				fields["parent_thread_id"] = ids.parentThreadID
-			}
-			if ids.subagentKind != "" {
-				fields["subagent_kind"] = ids.subagentKind
-			}
-		} else {
-			// 防御：从另一账号/模式切过来时可能残留子代理头。
-			h.Del(openAICodexSubagentHeader)
-			h.Del(openAICodexParentThreadIDHeader)
-		}
+	if ids.mode == codexFingerprintMock {
+		// mock 会话里的每个 turn 都是该会话的普通 root turn，不带子代理标记
+		// （responses_metadata.rs:485）。从另一账号/模式切过来时可能残留，删除。
+		h.Del(openAICodexSubagentHeader)
+		h.Del(openAICodexParentThreadIDHeader)
 		if ids.threadSource != "" {
 			fields["thread_source"] = ids.threadSource
 		}
@@ -843,7 +729,7 @@ func applyCodexFingerprintToClientMetadataMap(existing map[string]any, ids *code
 		return modified
 	}
 
-	// session / full / subagent 模式
+	// session / full / mock 模式
 	existing["session_id"] = ids.sessionID
 	existing["thread_id"] = ids.threadID
 	existing["turn_id"] = ids.turnID
@@ -858,22 +744,11 @@ func applyCodexFingerprintToClientMetadataMap(existing map[string]any, ids *code
 		"window_number":           ids.windowNumber,
 		"turn_started_at_unix_ms": ids.turnStartedAtUnixMs,
 	}
-	if ids.mode == codexFingerprintSubagent {
+	if ids.mode == codexFingerprintMock {
 		// 与出站头保持同一份身份：flat client_metadata 与内嵌 x-codex-turn-metadata
-		// 必须一致。root turn 不带子代理字段，兄弟 turn 才带父线程与子代理类型。
-		if !ids.isRootTurn {
-			existing[openAICodexSubagentHeader] = openAICodexSubagentThreadSpawnValue
-			if ids.parentThreadID != "" {
-				existing[openAICodexParentThreadIDHeader] = ids.parentThreadID
-				fields["parent_thread_id"] = ids.parentThreadID
-			}
-			if ids.subagentKind != "" {
-				fields["subagent_kind"] = ids.subagentKind
-			}
-		} else {
-			delete(existing, openAICodexSubagentHeader)
-			delete(existing, openAICodexParentThreadIDHeader)
-		}
+		// 都只声明该会话的普通 root 线程，不带子代理字段。
+		delete(existing, openAICodexSubagentHeader)
+		delete(existing, openAICodexParentThreadIDHeader)
 		if ids.threadSource != "" {
 			fields["thread_source"] = ids.threadSource
 		}
@@ -947,9 +822,9 @@ func shouldRewriteCodexFingerprintPromptCacheKey(ids *codexFingerprintIDs, promp
 	if ids == nil || !ids.originalBodySessionIDCaptured || ids.originalBodySessionID == "" || ids.sessionID == "" {
 		return false
 	}
-	// subagent 模式同样让 prompt_cache_key 跟随收敛后的 session：子代理共享父
-	// 会话的缓存命名空间，正是真实 Codex 的行为。
-	if ids.mode != codexFingerprintSession && ids.mode != codexFingerprintFull && ids.mode != codexFingerprintSubagent {
+	// mock 模式同样让 prompt_cache_key 跟随收敛后的 session：真实 Codex 的
+	// prompt_cache_key 就是会话派生的缓存命名空间。
+	if ids.mode != codexFingerprintSession && ids.mode != codexFingerprintFull && ids.mode != codexFingerprintMock {
 		return false
 	}
 	return promptCacheKey == ids.originalBodySessionID
