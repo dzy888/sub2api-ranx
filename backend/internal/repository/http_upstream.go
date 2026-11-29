@@ -381,15 +381,25 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 		return nil, err
 	}
 
+	// 指纹客户端走 http2.Transport 时同样参与 HTTP 代理的 h2 兼容性回退：
+	// 失败按 openai_h2 口径记账，累计到阈值后上面的 acquire 会对该代理改用
+	// 只带 http/1.1 ALPN 的指纹档。非 OpenAI profile 或非 h2 档不参与。
+	tlsProtocolMode := upstreamProtocolModeDefault
+	if upstreamProfile == service.HTTPUpstreamProfileOpenAI && profileSupportsHTTP2(profile) {
+		tlsProtocolMode = upstreamProtocolModeOpenAIH2
+	}
+
 	client := s.httpClientForUpstreamRequest(entry.client, req)
 	client = httpClientWithUpstreamPolicies(client, s.wrapUpstreamRequestCompression)
 	resp, err := doWithOpenAIPreRequestRetry(client, req, proxyURL, upstreamProfile)
 	if err != nil {
+		s.recordOpenAIHTTP2Failure(upstreamProfile, tlsProtocolMode, entry.proxyKey, err)
 		atomic.AddInt64(&entry.inFlight, -1)
 		atomic.StoreInt64(&entry.lastUsed, time.Now().UnixNano())
 		slog.Debug("tls_fingerprint_request_failed", "account_id", accountID, "error", err)
 		return nil, err
 	}
+	s.recordOpenAIHTTP2Success(upstreamProfile, tlsProtocolMode, entry.proxyKey)
 
 	resp.Body = wrapTrackedBody(resp.Body, func() {
 		atomic.AddInt64(&entry.inFlight, -1)
@@ -686,6 +696,12 @@ func (s *httpUpstreamService) getClientEntryWithTLSHeaderTimeout(proxyURL string
 	settings := s.resolvePoolSettings(isolation, accountConcurrency)
 	settings = s.applyProfilePoolSettings(settings, upstreamProfile)
 	settings, headerTimeoutKey := applyResponseHeaderTimeoutOverride(settings, headerTimeout)
+	// h2 兼容性回退：HTTP 代理对 h2 不友好时指纹客户端同样降级到 HTTP/1.1。
+	// ALPN 必须一并去掉 h2，否则 uTLS 协商出 h2、Go 的 http.Transport 却按 1.1
+	// 发帧，服务器会直接断开。降级后 ALPN 变化会落到不同的缓存键，互不干扰。
+	if profileSupportsHTTP2(profile) && isHTTPProxyKey(proxyKey) && s.isOpenAIHTTP2FallbackActive(proxyKey) {
+		profile = fingerprintHTTP1Profile(profile)
+	}
 	// TLS 指纹客户端使用独立的缓存键：前缀区分普通客户端，profile 身份区分不同
 	// 指纹（Node 与 rustls 的 transport 类型都不同，不能互相复用）。
 	profileKey := ""
@@ -1684,6 +1700,18 @@ func profileSupportsHTTP2(profile *tlsfingerprint.Profile) bool {
 		}
 	}
 	return false
+}
+
+// fingerprintHTTP1Profile 返回只声明 http/1.1 的 profile 副本，用于 h2 兼容性
+// 回退。其余字段保持不变，TLS 指纹（密码套件、曲线、签名算法、扩展顺序）
+// 仍然收敛到同一档，只有 ALPN 从 "h2, http/1.1" 变成默认的 "http/1.1"。
+func fingerprintHTTP1Profile(profile *tlsfingerprint.Profile) *tlsfingerprint.Profile {
+	if profile == nil || !profileSupportsHTTP2(profile) {
+		return profile
+	}
+	clone := *profile
+	clone.ALPNProtocols = nil
+	return &clone
 }
 
 func buildUpstreamTransportWithTLSFingerprint(settings poolSettings, proxyURL *url.URL, profile *tlsfingerprint.Profile) (http.RoundTripper, error) {
