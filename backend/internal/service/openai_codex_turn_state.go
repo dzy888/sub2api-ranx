@@ -162,3 +162,69 @@ func (s *OpenAIGatewayService) sweepOpenAICodexTurnStateOrigins() {
 		return true
 	})
 }
+
+// 下面的两份逻辑补齐「代理侧回放」：真实 Codex 把 blob 保存在客户端进程里，
+// SDK/中转类客户端不会。网关按上游会话记一份，客户端漏带时补回，让多轮工具
+// 回合的请求形态与真码一致（sticky routing 也因此落在同一后端）。
+//
+// 存储键必须与出站 session-id 同源：mock 收敛模式下用收敛后的上游会话 ID，
+// 否则退回客户端自报的 session 头；账号 ID 拼进键里，避免 failover 后把
+// 上一账号铸造的 blob 回放到另一账号。
+func openAICodexTurnStateReplayKey(c *gin.Context, account *Account) string {
+	if c == nil || account == nil || account.ID <= 0 {
+		return ""
+	}
+	session := ""
+	if ids := stagedCodexFingerprintIDs(c, account); ids != nil {
+		session = strings.TrimSpace(ids.sessionID)
+	}
+	if session == "" && c.Request != nil {
+		session = extractClientSessionID(c.Request.Header)
+	}
+	if session == "" {
+		return ""
+	}
+	return strconv.FormatInt(account.ID, 10) + "\x00" + session
+}
+
+// bindOpenAICodexTurnStateReplay 记录本会话最近一次铸造的 turn-state。
+func (s *OpenAIGatewayService) bindOpenAICodexTurnStateReplay(c *gin.Context, account *Account, upstream http.Header) {
+	if s == nil || account == nil || upstream == nil || !account.UsesOpenAICodexProtocol() {
+		return
+	}
+	state := extractOpenAICodexTurnState(upstream)
+	if state == "" {
+		return
+	}
+	store := s.getOpenAIWSStateStore()
+	if store == nil {
+		return
+	}
+	key := openAICodexTurnStateReplayKey(c, account)
+	if key == "" {
+		return
+	}
+	store.BindSessionTurnState(0, key, state, s.openAIWSSessionStickyTTL())
+}
+
+// applyOpenAICodexTurnStateReplay 在出站请求缺少 turn-state 时补回本会话记录值。
+// 客户端自带时以客户端值为准（真实 Codex 的语义就是客户端持有 blob）。
+func (s *OpenAIGatewayService) applyOpenAICodexTurnStateReplay(c *gin.Context, account *Account, h http.Header) {
+	if s == nil || account == nil || h == nil || !account.UsesOpenAICodexProtocol() {
+		return
+	}
+	if strings.TrimSpace(h.Get(openAICodexTurnStateHeader)) != "" {
+		return
+	}
+	store := s.getOpenAIWSStateStore()
+	if store == nil {
+		return
+	}
+	key := openAICodexTurnStateReplayKey(c, account)
+	if key == "" {
+		return
+	}
+	if state, ok := store.GetSessionTurnState(0, key); ok && strings.TrimSpace(state) != "" {
+		h.Set(openAICodexTurnStateHeader, state)
+	}
+}

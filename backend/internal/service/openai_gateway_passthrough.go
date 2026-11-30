@@ -605,6 +605,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
 			s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
 		}
+		s.bindOpenAICodexTurnStateReplay(c, account, resp.Header)
 	} else if account.ParentAccountID != nil {
 		notifyOpenAIAutoReset(*account.ParentAccountID)
 	}
@@ -829,6 +830,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 		// conversation_id is a ChatGPT-web-only marker for this wire.
 		applyCodexOutboundEnvelope(req.Header)
 		req.Header.Del("conversation_id")
+		s.applyOpenAICodexTurnStateReplay(c, account, req.Header)
 	}
 
 	if req.Header.Get("content-type") == "" {

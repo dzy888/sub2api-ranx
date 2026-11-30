@@ -1817,6 +1817,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
 				s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
 			}
+			// 捕获本回合的 sticky routing token，供同会话后续请求回放。
+			s.bindOpenAICodexTurnStateReplay(c, account, resp.Header)
 		} else if account.IsShadow() && account.ParentAccountID != nil {
 			notifyOpenAIAutoReset(*account.ParentAccountID)
 		}
@@ -2231,6 +2233,8 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 		// envelope. conversation_id is a ChatGPT-web marker, not Codex CLI.
 		applyCodexOutboundEnvelope(req.Header)
 		req.Header.Del("conversation_id")
+		// 真实 Codex 在后续回合回传上游下发的 sticky routing token。
+		s.applyOpenAICodexTurnStateReplay(c, account, req.Header)
 	}
 
 	// Ensure required headers exist
