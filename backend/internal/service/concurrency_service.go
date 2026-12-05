@@ -56,6 +56,93 @@ type ConcurrencyCache interface {
 	CleanupStaleProcessSlots(ctx context.Context, activeRequestPrefix string) error
 }
 
+type openAIHTTPPacingCache interface {
+	OpenAIHTTPSendPacing(context.Context, int64, time.Duration, bool) (time.Duration, error)
+}
+
+type openAIHTTPPacedAccountKey struct{}
+
+func WithOpenAIHTTPPacedAccount(ctx context.Context, accountID int64) context.Context {
+	return context.WithValue(ctx, openAIHTTPPacedAccountKey{}, accountID)
+}
+
+// TryOpenAIHTTPSend returns a delay when the caller needs to release its
+// account slot and try again. A zero delay grants one dispatch.
+func (s *ConcurrencyService) TryOpenAIHTTPSend(ctx context.Context, accountID int64, rpm int) (time.Duration, error) {
+	if s == nil || rpm <= 0 {
+		return 0, errors.New("OpenAI HTTP pacing is not configured")
+	}
+	cache, ok := s.cache.(openAIHTTPPacingCache)
+	if !ok {
+		return 0, errors.New("OpenAI HTTP pacing requires shared Redis")
+	}
+	return cache.OpenAIHTTPSendPacing(ctx, accountID, time.Minute/time.Duration(rpm), false)
+}
+
+// AccountSlotRefresher 是可选的账号槽位心跳能力。
+// 账号槽位的存活窗口很短（见 repository 的 accountSlotLiveTTLSeconds），
+// 在飞请求必须定期续期，否则会被当成过期槽位清掉。
+type AccountSlotRefresher interface {
+	RefreshAccountSlot(ctx context.Context, accountID int64, requestID string) error
+}
+
+// accountSlotHeartbeatInterval 必须显著小于账号槽位存活窗口（120s）。
+// 声明为变量以便测试缩短间隔。
+var accountSlotHeartbeatInterval = 30 * time.Second
+
+const (
+	accountSlotHeartbeatTimeout = 2 * time.Second
+	// accountSlotHeartbeatMaxLifetime 是心跳的上限寿命：即使释放函数因故没被调用，
+	// 心跳协程也会自行退出，不会永久驻留（槽位本身 120s 后自然过期）。
+	accountSlotHeartbeatMaxLifetime = 30 * time.Minute
+)
+
+// startAccountSlotHeartbeat 在请求存活期间周期性刷新账号槽位的 score。
+// 返回的函数会停止心跳并等待其退出，重复调用安全。
+//
+// parent 是请求自身的 context：它结束时（handler 返回）心跳必须立即停，
+// 即使调用方漏调了释放函数。否则一条没被释放的槽位会被心跳一直续命，
+// 在管理端表现为「并发数一直降不下来，但请求早就结束了」。
+func startAccountSlotHeartbeat(parent context.Context, refresher AccountSlotRefresher, accountID int64, requestID string) func() {
+	if refresher == nil || accountID <= 0 || requestID == "" {
+		return func() {}
+	}
+	var parentDone <-chan struct{}
+	if parent != nil {
+		parentDone = parent.Done()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(accountSlotHeartbeatInterval)
+		defer ticker.Stop()
+		lifetime := time.NewTimer(accountSlotHeartbeatMaxLifetime)
+		defer lifetime.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-parentDone:
+				return
+			case <-lifetime.C:
+				return
+			case <-ticker.C:
+				opCtx, opCancel := context.WithTimeout(context.Background(), accountSlotHeartbeatTimeout)
+				_ = refresher.RefreshAccountSlot(opCtx, accountID, requestID)
+				opCancel()
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
+	}
+}
+
 type APIKeyConcurrencyCache interface {
 	TrackAPIKeySlot(ctx context.Context, apiKeyID int64, requestID string) error
 	ReleaseAPIKeySlot(ctx context.Context, apiKeyID int64, requestID string) error

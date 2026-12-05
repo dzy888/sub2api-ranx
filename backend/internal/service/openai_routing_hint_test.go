@@ -73,6 +73,39 @@ func TestSetOpenAICodexRoutingHintCanonicalizesOfficialServiceTiers(t *testing.T
 	})
 }
 
+func TestOpenAIOAuthHTTPPassthroughKeepsAnchoredSessionAcrossTurns(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	account := &Account{ID: 97, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Credentials: map[string]any{"chatgpt_account_id": "test-account"}}
+	svc := &OpenAIGatewayService{}
+	build := func(keyID int64, input, session string) *http.Request {
+		t.Helper()
+		body := []byte(`{"model":"gpt-5.6","input":` + input + `}`)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Set("api_key", &APIKey{ID: keyID})
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+		if session != "" {
+			c.Request.Header.Set("session-id", session)
+		}
+		req, err := svc.buildUpstreamRequestOpenAIPassthrough(context.Background(), c, account, body, "test-token")
+		require.NoError(t, err)
+		return req
+	}
+	first := `[{"role":"user","content":"First question"}]`
+	next := `[{"role":"user","content":"First question"},{"role":"assistant","content":"First answer"},{"role":"user","content":"Next question"}]`
+	other := `[{"role":"user","content":"Unrelated question"}]`
+	firstRequest := build(11, first, "")
+	nextRequest := build(11, next, "")
+	firstSession := firstRequest.Header.Get("session-id")
+	require.NotEmpty(t, firstSession)
+	require.Equal(t, firstSession, nextRequest.Header.Get("session-id"))
+	require.Equal(t, firstRequest.Header.Get("thread-id"), nextRequest.Header.Get("thread-id"))
+	require.NotEqual(t, firstSession, build(11, other, "").Header.Get("session-id"))
+	require.NotEqual(t, firstSession, build(12, first, "").Header.Get("session-id"))
+	require.Equal(t, build(11, first, "explicit-session").Header.Get("session-id"), build(11, other, "explicit-session").Header.Get("session-id"))
+	require.NotEqual(t, build(11, `[]`, "").Header.Get("session-id"), build(11, `[]`, "").Header.Get("session-id"))
+}
+
 func TestOpenAIOAuthHTTPBuildersSendRoutingHintFromFinalBody(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	oauthAccount := &Account{

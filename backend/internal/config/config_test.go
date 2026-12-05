@@ -150,6 +150,16 @@ func TestLoadUpstreamRequestCompression(t *testing.T) {
 	}
 }
 
+func TestLoadOpenAIHTTPPacingRPM(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	file := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(file, []byte("gateway:\n  openai_http_pacing_rpm:\n    97: 260\n"), 0o600))
+	t.Setenv("CONFIG_FILE", file)
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, map[int64]int{97: 260}, cfg.Gateway.OpenAIHTTPPacingRPM)
+}
+
 func TestLoadOpenAICodexRequestCompression(t *testing.T) {
 	for _, tc := range []struct{ env, want string }{
 		{"", "zstd"}, {"gzip", "gzip"}, {"off", "off"}, {"ws", ""},

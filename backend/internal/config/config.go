@@ -1409,6 +1409,10 @@ type GatewayConfig struct {
 	// ConcurrencySlotTTLMinutes: 并发槽位过期时间（分钟）
 	// 应大于最长 LLM 请求时间，防止请求完成前槽位过期
 	ConcurrencySlotTTLMinutes int `mapstructure:"concurrency_slot_ttl_minutes"`
+	// OpenAIConcurrencyRampAccountIDs enables gradual slot admission for selected accounts.
+	OpenAIConcurrencyRampAccountIDs []int64 `mapstructure:"openai_concurrency_ramp_account_ids"`
+	// OpenAIHTTPPacingRPM sets the maximum dispatch rate per selected account. Empty disables pacing.
+	OpenAIHTTPPacingRPM map[int64]int `mapstructure:"openai_http_pacing_rpm"`
 	// APIKeySlotTTLSeconds: 普通 API Key 并发槽位的独立过期时间（秒）。
 	// 0 表示继承 concurrency_slot_ttl_minutes 的有效值，升级默认不改变行为；
 	// 显式正值需不低于 30 秒（配置策略下限，非实测安全 SLA，见部署文档）。
@@ -3049,6 +3053,8 @@ func setDefaults() {
 	viper.SetDefault("gateway.idle_conn_timeout_seconds", 90) // 空闲连接超时（秒）
 	viper.SetDefault("gateway.max_upstream_clients", 5000)
 	viper.SetDefault("gateway.client_idle_ttl_seconds", 900)
+	viper.SetDefault("gateway.openai_concurrency_ramp_account_ids", []int64{})
+	viper.SetDefault("gateway.openai_http_pacing_rpm", map[string]int{})
 	viper.SetDefault("gateway.concurrency_slot_ttl_minutes", 30) // 并发槽位过期时间（支持超长请求）
 	viper.SetDefault("gateway.api_key_slot_ttl_seconds", 0)      // 普通 API Key 槽位独立 TTL；0=继承 concurrency_slot_ttl_minutes
 	viper.SetDefault("gateway.stream_data_interval_timeout", 180)
@@ -4002,6 +4008,22 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.ConcurrencySlotTTLMinutes <= 0 {
 		return fmt.Errorf("gateway.concurrency_slot_ttl_minutes must be positive")
+	}
+	if len(c.Gateway.OpenAIConcurrencyRampAccountIDs) > 0 && c.Runtime.RegionalConcurrencyFile != "" {
+		return fmt.Errorf("gateway.openai_concurrency_ramp_account_ids requires shared Redis concurrency authority")
+	}
+	for _, id := range c.Gateway.OpenAIConcurrencyRampAccountIDs {
+		if id <= 0 {
+			return fmt.Errorf("gateway.openai_concurrency_ramp_account_ids must contain only positive account IDs")
+		}
+	}
+	if len(c.Gateway.OpenAIHTTPPacingRPM) > 0 && c.Runtime.RegionalConcurrencyFile != "" {
+		return fmt.Errorf("gateway.openai_http_pacing_rpm requires shared Redis concurrency authority")
+	}
+	for id, rpm := range c.Gateway.OpenAIHTTPPacingRPM {
+		if id <= 0 || rpm < 1 || rpm > 60000 {
+			return fmt.Errorf("gateway.openai_http_pacing_rpm requires positive account IDs and RPM in [1, 60000]")
+		}
 	}
 	if c.Gateway.APIKeySlotTTLSeconds < 0 {
 		return fmt.Errorf("gateway.api_key_slot_ttl_seconds must be non-negative")
