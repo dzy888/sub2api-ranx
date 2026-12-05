@@ -961,6 +961,33 @@ func (c *concurrencyCache) BackoffAccountConcurrency(ctx context.Context, accoun
 	return accountConcurrencyBackoffScript.Run(ctx, c.rdb, []string{accountConcurrencyRampKey(accountID)}, seconds, maxConcurrency).Err()
 }
 
+// Both operations use Redis time and the same key. A denied request gets a
+// delay, not a future reservation, so cancellation cannot strand permits.
+var openAIHTTPSendPacingScript = redis.NewScript(`
+	redis.replicate_commands()
+	local clock = redis.call('TIME')
+	local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+	local key = KEYS[1]
+	local delay = tonumber(ARGV[1])
+	local cooling = ARGV[2] == '1'
+	local nextAt = tonumber(redis.call('GET', key)) or 0
+	if not cooling and nextAt > now then return nextAt - now end
+	if cooling then delay = math.max(delay, nextAt - now) end
+	redis.call('PSETEX', key, delay, now + delay)
+	return 0
+`)
+
+func (c *concurrencyCache) OpenAIHTTPSendPacing(ctx context.Context, accountID int64, delay time.Duration, cooling bool) (time.Duration, error) {
+	key := fmt.Sprintf("openai:http:pacing:account:%d", accountID)
+	mode := 0
+	if cooling {
+		mode = 1
+	}
+	millis := (delay-1)/time.Millisecond + 1
+	wait, err := openAIHTTPSendPacingScript.Run(ctx, c.rdb, []string{key}, int64(millis), mode).Int64()
+	return time.Duration(wait) * time.Millisecond, err
+}
+
 // RefreshAccountSlot 为仍在执行的请求续期账号槽位（心跳）。
 // 使用 ZADD XX：只续已存在的成员，不会把已释放或已过期的请求重新复活。
 func (c *concurrencyCache) RefreshAccountSlot(ctx context.Context, accountID int64, requestID string) error {

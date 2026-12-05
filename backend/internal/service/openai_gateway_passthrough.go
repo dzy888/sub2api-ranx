@@ -389,6 +389,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	responseID := ""
 	imageCount := 0
 	var imageOutputSizes []string
+	httpExchange := 0
 	for {
 		actualModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 		if actualModel == "" {
@@ -424,13 +425,25 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		if err := s.applyOpenAICodexTicket(ctx, account, actualModel, upstreamReq.Header); err != nil {
 			return nil, err
 		}
+		httpExchange++
 		upstreamStart := time.Now()
 		resp, err = func() (*http.Response, error) {
 			stop := s.startOpenAIHeaderWaitKeepalive(c, reqStream)
 			defer stop()
 			return s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 		}()
-		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
+		upstreamElapsedMs := time.Since(upstreamStart).Milliseconds()
+		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, upstreamElapsedMs)
+		if account.IsOpenAIOAuthLike() {
+			log := logger.FromContext(ctx)
+			if entry := log.Check(zap.DebugLevel, "openai.responses_http_exchange"); entry != nil {
+				status := 0
+				if resp != nil {
+					status = resp.StatusCode
+				}
+				entry.Write(zap.Int("exchange", httpExchange), zap.Int("http_status", status), zap.Bool("exchange_error", err != nil), zap.Int64("elapsed_ms", upstreamElapsedMs))
+			}
+		}
 		if err != nil {
 			if account.IsCopilotSDKEnabled() {
 				// Replaying a stateful turn after an ambiguous transport error can
@@ -831,6 +844,17 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	if account.UsesOpenAICodexProtocol() {
 		enforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(account))
 		applyCodexAccountDeviceIdentity(req.Header, account)
+		// Preserve the ordinary HTTP builder's anchored fallback for clients that
+		// send conversation history without an explicit session or cache key.
+		if c != nil && c.Request != nil && c.Request.Method == http.MethodPost &&
+			!isOpenAIResponsesCompactPath(c) &&
+			firstNonEmptyHeaderValue(req.Header, "session_id", "session-id", "conversation_id", "thread-id") == "" &&
+			codexTurnMetadataThreadID(req.Header.Get("x-codex-turn-metadata")) == "" &&
+			codexWindowIDThreadID(req.Header.Get("x-codex-window-id")) == "" {
+			if seed := deriveOpenAIAnchoredContentSessionSeed(body); seed != "" {
+				req.Header.Set("session_id", isolateOpenAIUpstreamSessionID(getAPIKeyIDFromContext(c), codexAccountIdentitySource(c, account), "content:"+seed))
+			}
+		}
 		// Same self-consistent session envelope as the non-passthrough builder;
 		// conversation_id is a ChatGPT-web-only marker for this wire.
 		applyCodexOutboundEnvelope(req.Header)
@@ -2377,6 +2401,31 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 	capacityFailoverSuppressedLogged := false
 	failedMessage := ""
 	clientOutputStarted := false
+	if account != nil && account.IsOpenAIOAuthLike() && logger.FromContext(ctx).Core().Enabled(zap.DebugLevel) {
+		streamStartedAt := time.Now()
+		defer func() {
+			terminal := timingTerminal(terminalEventType)
+			if terminal == "" {
+				switch {
+				case sawResponseFailed:
+					terminal = "failed"
+				case sawDone:
+					terminal = "done_marker"
+				case sawTerminalEvent:
+					terminal = "other"
+				default:
+					terminal = "missing"
+				}
+			}
+			logger.FromContext(ctx).Debug("openai.responses_sse_end",
+				zap.String("terminal", terminal),
+				zap.Bool("bare_error_seen", sawBareError),
+				zap.Bool("client_disconnected", clientDisconnected),
+				zap.Bool("semantic_output_seen", semanticOutputSeen),
+				zap.Int64("elapsed_ms", time.Since(streamStartedAt).Milliseconds()),
+			)
+		}()
+	}
 	codexFailureTerminal := account != nil && account.Platform == PlatformOpenAI
 	failureDelivered := false
 	suppressCurrentEvent := false

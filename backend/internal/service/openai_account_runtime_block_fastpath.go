@@ -150,6 +150,20 @@ func (s *ConcurrencyService) observeOpenAIConcurrency429(ctx context.Context, ac
 		isOpenAIRequestScopedCapacityResponse(http.StatusTooManyRequests, headers, body) {
 		return
 	}
+	if pacedID, _ := ctx.Value(openAIHTTPPacedAccountKey{}).(int64); pacedID == account.ID {
+		if cache, ok := s.cache.(openAIHTTPPacingCache); ok {
+			delay := time.Second
+			if advice, ok := parseUpstreamRetryAfterDelay(headers, body); ok && advice > 0 {
+				delay = advice
+			}
+			stateCtx, cancel := openAIAccountStateContext(ctx)
+			_, err := cache.OpenAIHTTPSendPacing(stateCtx, account.ID, delay, true)
+			cancel()
+			if err != nil {
+				slog.WarnContext(ctx, "OpenAI HTTP pacing cooldown update failed", "account_id", account.ID)
+			}
+		}
+	}
 	cache, ok := s.cache.(interface {
 		BackoffAccountConcurrency(context.Context, int64, int, time.Duration) error
 	})

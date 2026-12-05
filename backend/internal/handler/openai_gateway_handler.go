@@ -1052,6 +1052,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	var passthroughFailoverState openAIPassthroughFailoverState
 	omittedEncryptedHistory := false
 	upstreamAttempted := false
+	codexDispatch := 0
 
 	// 生图意图的 /v1/responses 请求必须调度到确实支持 Responses API 的账号，否则
 	// 会在 forward 阶段被静默降级为无法生图的 Chat Completions 直转（#4417）。
@@ -1115,6 +1116,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		return
 	}
 
+	pacingWaitBudget := 2 * time.Second
 	for {
 		// Streaming Forward intentionally detaches the upstream request so usage can
 		// be drained after a disconnect. Re-check the client context before every
@@ -1248,7 +1250,24 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		reqLog.Debug("openai.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 
+		var dispatchLog *zap.Logger
+		var slotStarted time.Time
+		if account.IsOpenAIOAuthLike() && !requireCompact && reqLog.Core().Enabled(zap.DebugLevel) {
+			codexDispatch++
+			dispatchLog = reqLog.With(zap.Int64("account_id", account.ID), zap.Int("dispatch", codexDispatch))
+			slotStarted = time.Now()
+		}
 		accountReleaseFunc, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog)
+		if dispatchLog != nil {
+			outcome := "acquired"
+			switch slotResult {
+			case openAISlotAcquireFailed:
+				outcome = "failed"
+			case openAISlotAcquireProfitVetoed:
+				outcome = "profit_veto"
+			}
+			dispatchLog.Debug("openai.responses_account_slot", zap.String("outcome", outcome), zap.Int64("elapsed_ms", time.Since(slotStarted).Milliseconds()))
+		}
 		if slotResult == openAISlotAcquireProfitVetoed {
 			// 利润终检否决：排除该账号重新选号，全池耗尽由下一轮选号报错；
 			// 否决次数达上限则直接终止，避免排队抢槽后才终检的延迟放大。
@@ -1261,7 +1280,66 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if slotResult != openAISlotAcquireOK {
 			return
 		}
+		pacingRPM := 0
+		if h.cfg != nil && !requireCompact && account.IsOpenAIOAuthLike() {
+			pacingRPM = h.cfg.Gateway.OpenAIHTTPPacingRPM[account.ID]
+		}
+		if pacingRPM > 0 {
+			ctx := c.Request.Context()
+			if !service.OpenAISameAccountRetryAdmissible(ctx, account.ID) {
+				if accountReleaseFunc != nil {
+					accountReleaseFunc()
+				}
+				if ctx.Err() == nil {
+					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Same-account retry is no longer available", streamStarted)
+				}
+				return
+			}
+			wait, pacingErr := h.concurrencyHelper.concurrencyService.TryOpenAIHTTPSend(ctx, account.ID, pacingRPM)
+			if wait > 0 || pacingErr != nil {
+				if accountReleaseFunc != nil {
+					accountReleaseFunc()
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				if pacingErr != nil {
+					reqLog.Warn("openai.responses_pacing_unavailable", zap.Int64("account_id", account.ID), zap.Error(pacingErr))
+					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Account dispatch pacing is temporarily unavailable", streamStarted)
+					return
+				}
+				if dispatchLog != nil {
+					dispatchLog.Debug("openai.responses_pacing_wait", zap.Duration("delay", wait), zap.Duration("budget_remaining", pacingWaitBudget))
+				}
+				if wait > pacingWaitBudget {
+					c.Header("Retry-After", strconv.FormatInt(int64((wait-1)/time.Second)+1, 10))
+					markOpsRoutingCapacityLimited(c)
+					h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error", "account_pacing_limited", "Account dispatch is busy, please retry later", streamStarted, false)
+					return
+				}
+				start := time.Now()
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+					pacingWaitBudget -= time.Since(start)
+				}
+				continue
+			}
+		}
 		retryRPM, rpmErr := rpmAdmission.acquire(c.Request.Context(), h.gatewayService, account, accountReleaseFunc, failedAccountIDs)
+		if dispatchLog != nil {
+			outcome := "admitted"
+			switch {
+			case retryRPM:
+				outcome = "exhausted"
+			case rpmErr != nil:
+				outcome = "unavailable"
+			}
+			dispatchLog.Debug("openai.responses_rpm_admission", zap.String("outcome", outcome))
+		}
 		if retryRPM {
 			continue
 		}
@@ -1293,7 +1371,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					accountReleaseFunc()
 				}
 			}()
-			return h.gatewayService.Forward(rpmAdmission.forwardContext(c.Request.Context(), account), c, account, attemptBody)
+			forwardCtx := rpmAdmission.forwardContext(c.Request.Context(), account)
+			if pacingRPM > 0 {
+				forwardCtx = service.WithOpenAIHTTPPacedAccount(forwardCtx, account.ID)
+			}
+			if dispatchLog != nil {
+				forwardCtx = logger.IntoContext(forwardCtx, dispatchLog)
+			}
+			return h.gatewayService.Forward(forwardCtx, c, account, attemptBody)
 		}()
 		if service.IsUpstreamModerationDenied(err) {
 			return
@@ -1460,10 +1545,17 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 								zap.Int("retry_count", sameAccountRetryCount[account.ID]),
 								zap.Duration("retry_delay", retryDelay),
 							)
+							backoffStarted := time.Now()
 							select {
 							case <-c.Request.Context().Done():
+								if dispatchLog != nil {
+									dispatchLog.Debug("openai.responses_retry_wait", zap.String("outcome", "canceled"), zap.Int64("elapsed_ms", time.Since(backoffStarted).Milliseconds()))
+								}
 								return
 							case <-time.After(retryDelay):
+								if dispatchLog != nil {
+									dispatchLog.Debug("openai.responses_retry_wait", zap.String("outcome", "elapsed"), zap.Int64("elapsed_ms", time.Since(backoffStarted).Milliseconds()))
+								}
 							}
 							continue
 						}

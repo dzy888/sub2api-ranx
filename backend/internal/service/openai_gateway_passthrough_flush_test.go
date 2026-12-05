@@ -12,8 +12,11 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type passthroughFlushTestWriter struct {
@@ -102,6 +105,42 @@ func runPassthroughFlushTest(
 		"",
 	)
 	return result, recorder, writer, err
+}
+
+func TestOpenAIStreamingPassthroughLogsObservedTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, terminal string
+	}{
+		{"completed", `{"type":"response.completed","response":{"id":"resp_fixture","usage":{"input_tokens":1}}}`, "completed"},
+		{"failed", `{"type":"response.failed","response":{"error":{"code":"route_rate_limit_exceeded","message":"fixture marker"}}}`, "failed"},
+		{"missing", `{"type":"response.created","response":{"id":"resp_fixture"}}`, "missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core, logs := observer.New(zap.DebugLevel)
+			ctx := logger.IntoContext(context.Background(), zap.New(core).With(zap.Int("dispatch", 2)))
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
+			svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}}
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader("data: " + tc.body + "\n\n")),
+			}
+			_, err := svc.handleStreamingResponsePassthrough(ctx, resp, c, &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth}, time.Now(), "", "")
+			if tc.terminal == "completed" {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+			entries := logs.FilterMessage("openai.responses_sse_end").All()
+			require.Len(t, entries, 1)
+			fields := entries[0].ContextMap()
+			require.Equal(t, tc.terminal, fields["terminal"])
+			require.EqualValues(t, 2, fields["dispatch"])
+			require.NotContains(t, fields, "message")
+			require.NotContains(t, fields, "body")
+		})
+	}
 }
 
 func TestOpenAIStreamingPassthroughFlushesAtCompleteEventBoundaries(t *testing.T) {

@@ -51,6 +51,36 @@ func TestLiveLeaseReplacesRegularSlotsAndCountsTowardLimits(t *testing.T) {
 	require.True(t, accountAcquired)
 }
 
+func TestOpenAIHTTPSendPacing(t *testing.T) {
+	server := miniredis.RunT(t)
+	now := time.Unix(1700000000, 0)
+	server.SetTime(now)
+	ctx := context.Background()
+	newCache := func() *concurrencyCache {
+		client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+		t.Cleanup(func() { _ = client.Close() })
+		return NewConcurrencyCache(client, 15, 60).(*concurrencyCache)
+	}
+	first, second := newCache(), newCache()
+	try := func(cache *concurrencyCache, id int64, delay time.Duration, cooling bool, want time.Duration) {
+		t.Helper()
+		wait, err := cache.OpenAIHTTPSendPacing(ctx, id, delay, cooling)
+		require.NoError(t, err)
+		require.Equal(t, want, wait)
+	}
+	interval := 250 * time.Millisecond
+	try(first, 97, interval, false, 0)
+	try(second, 97, interval, false, interval)
+	try(second, 98, interval, false, 0)
+	server.SetTime(now.Add(interval))
+	try(second, 97, interval, false, 0)
+	try(first, 97, 3*time.Second, true, 0)
+	try(second, 97, time.Second, true, 0)
+	try(second, 97, interval, false, 3*time.Second)
+	server.SetTime(now.Add(interval + 3*time.Second))
+	try(second, 97, interval, false, 0)
+}
+
 func TestAccountConcurrencyRampAndSharedBackoff(t *testing.T) {
 	server := miniredis.RunT(t)
 	now := time.Unix(1700000000, 0)

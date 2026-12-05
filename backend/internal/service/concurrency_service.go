@@ -58,6 +58,29 @@ type ConcurrencyCache interface {
 	CleanupStaleProcessSlots(ctx context.Context, activeRequestPrefix string) error
 }
 
+type openAIHTTPPacingCache interface {
+	OpenAIHTTPSendPacing(context.Context, int64, time.Duration, bool) (time.Duration, error)
+}
+
+type openAIHTTPPacedAccountKey struct{}
+
+func WithOpenAIHTTPPacedAccount(ctx context.Context, accountID int64) context.Context {
+	return context.WithValue(ctx, openAIHTTPPacedAccountKey{}, accountID)
+}
+
+// TryOpenAIHTTPSend returns a delay when the caller needs to release its
+// account slot and try again. A zero delay grants one dispatch.
+func (s *ConcurrencyService) TryOpenAIHTTPSend(ctx context.Context, accountID int64, rpm int) (time.Duration, error) {
+	if s == nil || rpm <= 0 {
+		return 0, errors.New("OpenAI HTTP pacing is not configured")
+	}
+	cache, ok := s.cache.(openAIHTTPPacingCache)
+	if !ok {
+		return 0, errors.New("OpenAI HTTP pacing requires shared Redis")
+	}
+	return cache.OpenAIHTTPSendPacing(ctx, accountID, time.Minute/time.Duration(rpm), false)
+}
+
 // AccountSlotRefresher 是可选的账号槽位心跳能力。
 // 账号槽位的存活窗口很短（见 repository 的 accountSlotLiveTTLSeconds），
 // 在飞请求必须定期续期，否则会被当成过期槽位清掉。
