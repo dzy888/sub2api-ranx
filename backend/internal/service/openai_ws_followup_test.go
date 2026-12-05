@@ -192,13 +192,13 @@ func TestOpenAIWSManagedCodexInterrupt(t *testing.T) {
 			frame, err = readPassthroughLifecycleFrame(t, client, time.Second)
 			require.NoError(t, err)
 			require.Contains(t, string(frame), "response.completed")
+			frame, err = readPassthroughLifecycleFrame(t, client, time.Second)
+			require.NoError(t, err)
+			require.JSONEq(t, accepted, string(frame))
 			select {
 			case proxyErr := <-done:
-				var closeErr *OpenAIWSClientCloseError
-				require.ErrorAs(t, proxyErr, &closeErr)
-				require.Equal(t, coderws.StatusGoingAway, closeErr.StatusCode())
-			case <-ctx.Done():
-				t.Fatal("gateway did not return after consuming the interrupt")
+				t.Fatalf("bridge closed after acknowledging an interrupt: %v", proxyErr)
+			default:
 			}
 		})
 	}

@@ -39,6 +39,19 @@
                     t(`admin.settings.tabs.${tab.key}`)
                   }}</span>
                 </button>
+                <NewFeatureBadge v-if="tab.key === 'features'" :notice-id="NEW_FEATURE_NOTICES.errorRequestInsights" :user-id="authStore.user?.id" class="settings-tab-badge" />
+                <NewFeatureBadge
+                  v-if="tab.key === 'features'"
+                  data-notice="api-key-multi-group" :notice-id="NEW_FEATURE_NOTICES.apiKeyMultiGroupPolicy"
+                  :user-id="authStore.user?.id"
+                  class="settings-tab-badge"
+                />
+                <NewFeatureBadge
+                  v-if="tab.key === 'email'"
+                  :notice-id="NEW_FEATURE_NOTICES.resendEmailProvider"
+                  :user-id="authStore.user?.id"
+                  class="settings-tab-badge"
+                />
                 <NewFeatureBadge
                   v-if="tab.key === 'features'"
                   :notice-id="NEW_FEATURE_NOTICES.protocolFeatureSwitches"
@@ -7480,7 +7493,21 @@
 
         <!-- Tab: Features (功能开关) -->
         <div v-show="activeTab === 'features'" class="space-y-6">
+          <ErrorRequestSettings v-model="form.error_requests_balance_mode" :user-id="authStore.user?.id" />
         <SmartOpsSidebarSettings v-model="form.smart_ops_hidden_menu_items" />
+        <div class="card" data-testid="api-key-multi-group-settings">
+          <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+            <h2 id="settings-section-api-key-multi-group" tabindex="-1" class="flex items-center gap-2 text-lg font-semibold text-gray-900 dark:text-white">
+              {{ t('admin.settings.features.apiKeyMultiGroup.title') }}
+              <NewFeatureBadge data-notice="api-key-multi-group" :notice-id="NEW_FEATURE_NOTICES.apiKeyMultiGroupPolicy" :user-id="authStore.user?.id" />
+            </h2>
+            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">{{ t('admin.settings.features.apiKeyMultiGroup.description') }}</p>
+          </div>
+          <div class="flex items-center justify-between gap-4 p-6">
+            <label for="api-key-multi-group-enabled" class="font-medium text-gray-900 dark:text-white">{{ t('admin.settings.features.apiKeyMultiGroup.enabled') }}</label>
+            <Toggle id="api-key-multi-group-enabled" v-model="form.api_key_multi_group_enabled" />
+          </div>
+        </div>
         <div class="card" data-testid="protocol-feature-switches">
           <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
             <h2 class="flex items-center gap-2 text-lg font-semibold text-gray-900 dark:text-white">
@@ -9135,7 +9162,7 @@
             </div>
           </div>
 
-          <!-- SMTP Settings - Only show when email verification is enabled -->
+          <!-- Email provider settings - Only show when email verification is enabled -->
           <div v-if="form.email_verify_enabled" class="card">
             <div
               class="flex items-center justify-between border-b border-gray-100 px-6 py-4 dark:border-dark-700"
@@ -9144,11 +9171,17 @@
                 <h2 id="settings-section-smtp" tabindex="-1" class="text-lg font-semibold text-gray-900 dark:text-white">
                   {{ t("admin.settings.smtp.title") }}
                 </h2>
+                <NewFeatureBadge
+                  :notice-id="NEW_FEATURE_NOTICES.resendEmailProvider"
+                  :user-id="authStore.user?.id"
+                  class="mt-2"
+                />
                 <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
                   {{ t("admin.settings.smtp.description") }}
                 </p>
               </div>
               <button
+                v-if="form.email_provider === 'smtp'"
                 type="button"
                 @click="testSmtpConnection"
                 :disabled="testingSmtp || loadFailed"
@@ -9180,10 +9213,49 @@
                     : t("admin.settings.smtp.testConnection")
                 }}
               </button>
+              <button
+                v-else
+                type="button"
+                @click="sendTestEmail"
+                :disabled="sendingTestEmail || loadFailed"
+                class="btn btn-secondary btn-sm"
+              >
+                {{ sendingTestEmail ? t("admin.settings.testEmail.sending") : t("admin.settings.testEmail.sendTestEmail") }}
+              </button>
             </div>
             <div class="space-y-6 p-6">
+              <div>
+                <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+                  {{ t("admin.settings.smtp.provider") }}
+                </label>
+                <select v-model="form.email_provider" class="input" data-testid="email-provider-select">
+                  <option value="smtp">SMTP</option>
+                  <option value="resend">Resend</option>
+                </select>
+                <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                  {{ form.email_provider === 'resend' ? t("admin.settings.smtp.resendHint") : t("admin.settings.smtp.smtpHint") }}
+                </p>
+              </div>
+              <div v-if="form.email_provider === 'resend'">
+                <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+                  {{ t("admin.settings.smtp.resendAPIKey") }}
+                </label>
+                <input
+                  v-model="form.resend_api_key"
+                  type="password"
+                  class="input"
+                  autocomplete="new-password"
+                  autocapitalize="off"
+                  spellcheck="false"
+                  data-testid="resend-api-key"
+                  :placeholder="form.resend_api_key_configured ? t('admin.settings.smtp.resendKeyConfiguredPlaceholder') : t('admin.settings.smtp.resendKeyPlaceholder')"
+                />
+                <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                  {{ form.resend_api_key_configured ? t("admin.settings.smtp.resendKeyConfiguredHint") : t("admin.settings.smtp.resendKeyHint") }}
+                </p>
+              </div>
               <div class="grid grid-cols-1 gap-6 md:grid-cols-2">
-                <div>
+                <div v-if="form.email_provider === 'smtp'">
                   <label
                     class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300"
                   >
@@ -9196,7 +9268,7 @@
                     :placeholder="t('admin.settings.smtp.hostPlaceholder')"
                   />
                 </div>
-                <div>
+                <div v-if="form.email_provider === 'smtp'">
                   <label
                     class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300"
                   >
@@ -9211,7 +9283,7 @@
                     :placeholder="t('admin.settings.smtp.portPlaceholder')"
                   />
                 </div>
-                <div>
+                <div v-if="form.email_provider === 'smtp'">
                   <label
                     class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300"
                   >
@@ -9224,7 +9296,7 @@
                     :placeholder="t('admin.settings.smtp.usernamePlaceholder')"
                   />
                 </div>
-                <div>
+                <div v-if="form.email_provider === 'smtp'">
                   <label
                     class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300"
                   >
@@ -9282,7 +9354,7 @@
               </div>
 
               <!-- Use TLS Toggle -->
-              <div
+              <div v-if="form.email_provider === 'smtp'"
                 class="flex items-center justify-between border-t border-gray-100 pt-4 dark:border-dark-700"
               >
                 <div>
@@ -9714,6 +9786,7 @@ import { useAppStore, useAuthStore } from "@/stores";
 import { formatBalanceRechargeMultiplier } from "@/utils/rechargeBonus";
 import { useAdminSettingsStore } from "@/stores/adminSettings";
 import SmartOpsSidebarSettings from "@/components/settings/SmartOpsSidebarSettings.vue";
+import ErrorRequestSettings from '@/components/settings/ErrorRequestSettings.vue';
 import NewFeatureBadge from "@/components/common/NewFeatureBadge.vue";
 import GroupSelector from "@/components/common/GroupSelector.vue";
 import { NEW_FEATURE_NOTICES } from "@/constants/newFeatureNotices";
@@ -10382,10 +10455,12 @@ type SettingsForm = Omit<
   | "openai_oauth_scheduling_rate_multiplier"
 > & {
   /** Form always binds a concrete boolean (SystemSettings marks this optional). */
+  api_key_multi_group_enabled: boolean;
   channel_monitor_hide_throughput: boolean;
   channel_monitor_show_quota: boolean;
   channel_monitor_hide_user_ranking: boolean;
   smtp_password: string;
+  resend_api_key: string;
   turnstile_secret_key: string;
   tencent_captcha_app_secret_key: string;
   tencent_captcha_cloud_secret_id: string;
@@ -10544,6 +10619,9 @@ const form = reactive<SettingsForm>({
   }>,
   frontend_url: "",
   smtp_host: "",
+  email_provider: "smtp",
+  resend_api_key: "",
+  resend_api_key_configured: false,
   smtp_port: 587,
   smtp_username: "",
   smtp_password: "",
@@ -10744,6 +10822,7 @@ const form = reactive<SettingsForm>({
   available_channels_enabled: false,
   // Subscription feature switch (user sidebar "My Subscriptions" entry)
   subscription_enabled: true,
+  api_key_multi_group_enabled: true,
   // Model Plaza feature switches + description
   model_plaza_enabled: false,
   model_plaza_require_auth: false,
@@ -10758,6 +10837,7 @@ const form = reactive<SettingsForm>({
   // Affiliate (邀请返利) feature switch
   affiliate_enabled: false,
   // Allow user view error requests
+  error_requests_balance_mode: 'hide' as 'hide' | 'collapse',
   allow_user_view_error_requests: false,
   // 使用详情中长上下文计费 x2 徽标展示（默认开启）
   usage_show_long_context_badge: true,
@@ -11812,6 +11892,7 @@ async function loadSettings() {
     form.channel_monitor_hide_user_ranking = Boolean(
       settings.channel_monitor_hide_user_ranking
     );
+    form.api_key_multi_group_enabled = settings.api_key_multi_group_enabled !== false;
     form.excel_bps_enabled = settings.excel_bps_enabled !== false;
     form.prism_browser_enabled = Boolean(settings.prism_browser_enabled);
     form.prism_browser_base_url = settings.prism_browser_base_url || "http://127.0.0.1:8319/v1";
@@ -11859,6 +11940,7 @@ async function loadSettings() {
     );
     registrationEmailSuffixWhitelistDraft.value = "";
     form.smtp_password = "";
+    form.resend_api_key = "";
     smtpPasswordManuallyEdited.value = false;
     form.turnstile_secret_key = "";
     form.tencent_captcha_app_secret_key = "";
@@ -12307,6 +12389,8 @@ async function saveSettings() {
       smtp_port: form.smtp_port,
       smtp_username: form.smtp_username,
       smtp_password: form.smtp_password || undefined,
+      email_provider: form.email_provider,
+      resend_api_key: form.resend_api_key || undefined,
       smtp_from_email: form.smtp_from_email,
       smtp_from_name: form.smtp_from_name,
       smtp_use_tls: form.smtp_use_tls,
@@ -12578,6 +12662,7 @@ async function saveSettings() {
       available_channels_enabled: form.available_channels_enabled,
       // Subscription feature switch
       subscription_enabled: form.subscription_enabled,
+      api_key_multi_group_enabled: form.api_key_multi_group_enabled,
       // Model Plaza feature switches + description
       model_plaza_enabled: form.model_plaza_enabled,
       model_plaza_require_auth: form.model_plaza_require_auth,
@@ -12594,6 +12679,7 @@ async function saveSettings() {
       },
       // Affiliate (邀请返利) feature switch
       affiliate_enabled: form.affiliate_enabled,
+      error_requests_balance_mode: form.error_requests_balance_mode,
       allow_user_view_error_requests: form.allow_user_view_error_requests,
       usage_show_long_context_badge: form.usage_show_long_context_badge,
       usage_show_cache_rate: form.usage_show_cache_rate,
@@ -12695,6 +12781,7 @@ async function saveSettings() {
     );
     registrationEmailSuffixWhitelistDraft.value = "";
     form.smtp_password = "";
+    form.resend_api_key = "";
     smtpPasswordManuallyEdited.value = false;
     form.turnstile_secret_key = "";
     form.aliyun_captcha_access_key_secret = "";
@@ -12816,6 +12903,8 @@ async function sendTestEmail() {
       : "";
     const result = await adminAPI.settings.sendTestEmail({
       email: testEmailAddress.value,
+      email_provider: form.email_provider,
+      resend_api_key: form.resend_api_key || undefined,
       smtp_host: form.smtp_host,
       smtp_port: form.smtp_port,
       smtp_username: form.smtp_username,

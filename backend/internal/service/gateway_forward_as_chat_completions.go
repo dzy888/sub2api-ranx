@@ -32,10 +32,14 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	body []byte,
 	parsed *ParsedRequest,
 ) (*ForwardResult, error) {
+	if !accountAllowedByAPIKeyGroup(ctx, account) {
+		return nil, ErrAPIKeyPrimaryGroupRequired
+	}
 	if err := CheckUpstreamModeration(ctx, c, account); err != nil {
 		return nil, err
 	}
 
+	body = filterDeepSeekRequest(body, account)
 	startTime := time.Now()
 
 	// 1. Parse Chat Completions request
@@ -219,6 +223,10 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && s.rateLimitService != nil && account.IsAnthropicOAuthOrSetupToken() {
+		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
+	}
+
 	// 13. Handle normal response
 	// Read Anthropic SSE → convert to Responses events → convert to CC format
 	var result *ForwardResult
@@ -302,6 +310,7 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		observeAnthropicUpstreamResponseModel(c, []byte(payload))
 
 		observer.ObserveAnthropic([]byte(payload))
+		usage.observeAntiDistillationEvent([]byte(payload))
 		streamStatus.observe(&event, payload)
 		if event.Type == "error" {
 			break
@@ -406,6 +415,7 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		c.JSON(http.StatusOK, ccResp)
 	}
 
+	usage.antiDistillationCompleted = true
 	result := &ForwardResult{
 		UpstreamResponseServiceTier: observer.ServiceTier(),
 		RequestID:                   requestID,
@@ -473,6 +483,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	anthState.Model = originalModel
 	ccState := apicompat.NewResponsesEventToChatState()
 	ccState.Model = originalModel
+	toolNameRestorer := newToolNameStreamRestorer(toolNameRewriteFromContext(c))
 
 	var usage ClaudeUsage
 	var firstTokenMs *int
@@ -595,8 +606,20 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		if stream.upstreamErrType != "" {
 			break
 		}
-		processAnthropicEvent(&event)
+		if toolNameRestorer == nil {
+			processAnthropicEvent(&event)
+		} else {
+			var restored [2][]byte
+			n := toolNameRestorer.restoreInto(streamEventBytes(payload), &restored)
+			for _, data := range restored[:n] {
+				var restoredEvent apicompat.AnthropicStreamEvent
+				if json.Unmarshal(data, &restoredEvent) == nil {
+					processAnthropicEvent(&restoredEvent)
+				}
+			}
+		}
 	}
+	flushToolNameCarry(c, c.Writer.Size() != writerSizeBeforeStream, toolNameRestorer, processAnthropicEvent)
 
 	if failure := stream.failure(); failure != nil {
 		return finishAnthropicCompatStreamFailure(c, writerSizeBeforeStream, failure, resultWithUsage(), func() {

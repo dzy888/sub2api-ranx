@@ -1,5 +1,7 @@
 export default {
+
     accounts: {
+      statsRead: {"failed": "用量加载失败，请重试", "missing": "部分账号用量未返回，请重试", "retry": "重试", "updated": "更新于 {time}", "stale": "显示上次数据，尚未更新", "lifetimePending": "累计用量更新中", "lifetimeStale": "累计用量已过期", "lifetimeUnknown": "累计用量暂不可用"},
       domesticRouteAutoSchedule: '国模线路测试自动调度',
       domesticRouteAutoScheduleHint: '每小时沿此账号的出口发送一次短流式请求，可能消耗上游额度。首字低于 3 秒开启调度，达到 3 秒、超时或上游失败时关闭。暂停调度期间继续复测。',
       platformSwitch: {
@@ -432,6 +434,7 @@ export default {
       subscriptionExpires: '到期',
       // 容量状态提示
       capacity: {
+        concurrencyUnavailable: '当前并发占用暂不可用，请刷新重试',
         windowCost: {
           blocked: '5h窗口费用超限，账号暂停调度',
           stickyOnly: '5h窗口费用达阈值，仅允许粘性会话',
@@ -570,6 +573,7 @@ export default {
             example: '示例：…/organization/org-0610bE2D…/projects/proj_0798F20…/api_keys → org-0610bE2D… 填「组织 ID」，proj_0798F20… 填「项目 ID」',
           },
         },
+        schedulingThresholdCreateHint: '可选：为该账号覆盖平台级自动停调阈值（按上游原生窗口百分比）。不勾选则跟随系统设置。',
         balance: '余额 --',
         window5h: '5h',
         windowWeekly: '7d',
@@ -577,6 +581,8 @@ export default {
         probe: '查询',
         probeTooltip: '请求供应商额度端点，查询 5 小时 / 每周滚动窗口用量',
         balanceProbeTooltip: '请求供应商余额端点，查询账户余额',
+        balanceSnapshot: '余额快照',
+        balanceSnapshotTooltip: '已保存的余额快照，可能过期或来自之前的端点；未确认支持余额接口的自定义端点不提供查询。',
         balanceLow: '余额不足',
         noBalanceEndpoint: '该平台暂无余额查询接口',
       },
@@ -1585,6 +1591,9 @@ export default {
           idleTimeoutHint: '会话空闲超时后自动释放'
         },
         rpmLimit: {
+          strictBaseRpmHint: '每分钟最大请求数，留空使用 200；关闭开关可取消限制。',
+          invalidLimit: 'RPM 限制须为 0–10000 的整数',
+          editOpenaiHint: '单账号每分钟请求上限，未配置时默认 0（关闭）。保存后生效；达到上限暂停调度，下一分钟自动恢复。',
           label: 'RPM 限制',
           hint: '限制每分钟请求数量，保护上游账号',
           openaiHint: '仅限制 OpenAI OAuth：按自然分钟计数，达到上限后暂停调度，下一分钟自动恢复；粘性请求也受限，已准入的失败请求不退还次数。',
@@ -2337,6 +2346,8 @@ export default {
         todayRequests: '今日请求',
         todayTokens: '今日 Token',
         todayCost: '今日计费',
+        upstreamErrors: '上游错误',
+        totalUpstreamErrors: '30天上游错误',
         usageTrend: '30天费用与请求趋势',
         noData: '该账号暂无使用数据'
       }

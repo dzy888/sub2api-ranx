@@ -1,4 +1,5 @@
 export default {
+  rpm: { label: 'RPM 限制', hint: 'OpenAI OAuth 首次配置时写入账号，默认 200；0 表示关闭。仅在启用首次配置后应用于新建或导入账号，不修改已有账号。', invalid: 'RPM 限制须为 0–10000 的整数' },
   apikeyDisposition: {
     timerSource: 'OAuth 首次配置自动处置',
     superseded: '账号已变更或配对关闭未执行，已跳过自动处置',
@@ -68,9 +69,9 @@ export default {
   "hint": "普通探针分支保留原确认流程。HTTP 429 压力只触发下方独立测试，不代表答案错误，也不直接降低账号并发。",
   "conditions": "判断条件",
   "conditionsRequired": "请勾选 429 条件或启用糖果题复核。",
-  "candyRetest": "即时复核糖果题，两次均明确答错才处置",
+  "candyRetest": "即时复核两次糖果题，每次答错或答题限流（HTTP 429）均计入处置条件",
   "probeEvent": "降智 {percent}% ≥ {threshold}% · {samples} 个明确轮次",
-  "candyEvent": "{model} 糖果复核 · {wrong}/2 次明确答错",
+  "candyEvent": "{model} 糖果复核 · 答错 {wrong} 次，答题限流 {rateLimited} 次",
   "upstream429": "429 错误率过高",
   "upstreamErrorThreshold": "上游错误率阈值（%）",
   "upstream429ShareThreshold": "429 占错误响应阈值（%）",

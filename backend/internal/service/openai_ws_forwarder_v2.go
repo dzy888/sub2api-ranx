@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"golang.org/x/net/http/httpguts"
 )
@@ -403,7 +404,6 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			}
 			return nil, &agentIdentityTaskRecoveredError{}
 		}
-		s.handleOpenAIWSDialTransientFailure(ctx, account, mappedModel, err)
 		dialStatus, dialClass, dialCloseStatus, dialCloseReason, dialRespServer, dialRespVia, dialRespCFRay, dialRespReqID := summarizeOpenAIWSDialError(err)
 		logOpenAIWSModeInfo(
 			"acquire_fail account_id=%d account_type=%s transport=%s reason=%s dial_status=%d dial_class=%s dial_close_status=%s dial_close_reason=%s dial_resp_server=%s dial_resp_via=%s dial_resp_cf_ray=%s dial_resp_x_request_id=%s cause=%s preferred_conn_id=%s force_new_conn=%v ws_host=%s ws_path=%s proxy_enabled=%v",
@@ -427,6 +427,26 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			account.ProxyID != nil && account.Proxy != nil,
 		)
 		var dialErr *openAIWSDialError
+		// Acquire failed before either prewarm or response.create. Reuse the
+		// ordinary HTTP account policy and handler budgets only for a fresh,
+		// portable accelerated POST with explicit account rejection evidence.
+		if accelerateHTTPSSE && reqStream && ctx.Err() == nil && c != nil && c.Writer != nil &&
+			!c.Writer.Written() && !IsResponseCommitted(c) && turnState == "" &&
+			ctx.Value(openAIWSHandshakeReplayKey{}) == true &&
+			OpenAIWSAgentRecoveryCanRetry(ctx) && !OpenAIAgentRecoveryNoReplay(ctx) && codexWSAnchorFromContext(ctx) == nil &&
+			s.openAIWSAccountReplayPayloadPortable(payloadAsJSONBytes(payload)) &&
+			errors.As(err, &dialErr) && dialErr != nil &&
+			(isOpenAIExplicitAccountCredential401(dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody) ||
+				isOpenAIExplicitQuota429(dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody)) {
+			rejection := s.handleFailoverErrorResponsePassthrough(ctx,
+				&http.Response{StatusCode: dialErr.StatusCode, Header: dialErr.ResponseHeaders},
+				c, account, payloadAsJSONBytes(payload), dialErr.ResponseBody)
+			return nil, &openAIWSHandshakeAccountFailover{cause: rejection, meter: regionalMeterAttemptFrom(ctx)}
+		}
+		// The failover handler above owns account state when it returns a retry.
+		// Every other handshake still records trustworthy credential failures,
+		// including nonportable history and a client cancelled after the refusal.
+		s.handleOpenAIWSDialTransientFailure(ctx, account, mappedModel, err)
 		if errors.As(err, &dialErr) && dialErr != nil && dialErr.StatusCode == http.StatusTooManyRequests {
 			s.persistOpenAIWSRateLimitSignal(ctx, account, dialErr.ResponseHeaders, nil, "rate_limit_exceeded", "rate_limit_error", strings.TrimSpace(err.Error()), mappedModel)
 		}
@@ -499,10 +519,8 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		handshakeTurnState != "",
 		len(handshakeTurnState),
 	)
-	// A legacy upgrade response is available only to the request that opened
-	// this socket. Reuse must not expose that value to a later HTTP request.
-	// Stage the legacy handshake value for this attempt only. Request-scoped
-	// response metadata takes precedence when it arrives before HTTP commits.
+	// 握手状态仅供建立连接的请求使用。提交 HTTP 响应前，以本轮元数据为准。
+	// 在真正写入响应前保留状态，避免配额故障转移泄露本次尝试的状态。
 	var responseTurnState http.Header
 	if !lease.Reused() && handshakeTurnState != "" {
 		responseTurnState = http.Header{http.CanonicalHeaderKey(openAIWSTurnStateHeader): {handshakeTurnState}}
@@ -723,6 +741,17 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		c.Header("Cache-Control", "no-cache")
 		c.Header("Connection", "keep-alive")
 		c.Header("X-Accel-Buffering", "no")
+		// Until a frame is written, the caller still owns the response format.
+		// Gin otherwise retains the SSE Content-Type when a failover or terminal
+		// error is subsequently returned as JSON.
+		defer func() {
+			if !c.Writer.Written() {
+				c.Writer.Header().Del("Content-Type")
+				c.Writer.Header().Del("Cache-Control")
+				c.Writer.Header().Del("Connection")
+				c.Writer.Header().Del("X-Accel-Buffering")
+			}
+		}()
 		f, ok := c.Writer.(http.Flusher)
 		if !ok {
 			lease.MarkBroken()
@@ -756,6 +785,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	emitStreamMessage := func(message []byte, forceFlush bool) {
 		if clientDisconnected {
 			return
+		}
+		if stripped, ok := stripOpenAISafetyReviewDetailsForClient(message); ok {
+			message = stripped
 		}
 		commitResponseTurnState()
 		frame := make([]byte, 0, len(message)+8)
@@ -1004,6 +1036,53 @@ readLoop:
 			markOpenAICyberPolicyEvent(c, message, http.StatusOK, usage)
 		}
 
+		// Missing output alone never permits replay. Only an explicit quota
+		// refusal of a self-contained accelerated POST can return to the HTTP
+		// handler's existing admission, cooldown and account-switch budget.
+		if accelerateHTTPSSE && reqStream && (eventType == "error" || eventType == "response.failed") &&
+			isOpenAIExplicitStreamQuota(message) {
+			lease.MarkBroken()
+			quotaBody := openAICapacityShedRuleBody(message)
+			errCode, errType, errMessage := parseOpenAIWSErrorEventFields(quotaBody)
+			s.persistOpenAIWSRateLimitSignal(openAI429LeaseObservation(ctx, lease), account, lease.HandshakeHeaders(), quotaBody, errCode, errType, errMessage, mappedModel)
+			if !clientDisconnected && ctx.Err() == nil && !wroteDownstream &&
+				!c.Writer.Written() && !IsResponseCommitted(c) && turnState == "" && preferredConnID == "" &&
+				ctx.Value(openAIWSHandshakeReplayKey{}) == true &&
+				OpenAIWSAgentRecoveryCanRetry(ctx) && !OpenAIAgentRecoveryNoReplay(ctx) &&
+				codexWSAnchorFromContext(ctx) == nil && regionalMeterAttemptFrom(ctx) == nil &&
+				openAIWSStreamQuotaReplayStatus(message) && s.openAIWSAccountReplayPayloadPortable(payloadAsJSONBytes(payload)) {
+				// Do not publish A's buffered control frames or handshake state to
+				// B. Known usage stays attached to A; absence of usage stays unknown.
+				// The handler now owns the final wire format, including JSON if
+				// its retry budget or eligible account set is exhausted.
+				partial := partialResultWithUsage()
+				if partial != nil && partial.RequestID == "" {
+					// A local attempt identity keeps authoritative A usage distinct
+					// from B even when the provider omitted its response ID.
+					partial.RequestID = "ws_quota_" + uuid.NewString()
+				}
+				failure := s.newOpenAIWSRateLimitFailoverError(account, nil, quotaBody, "The usage limit has been reached")
+				failure.Reason = OpenAIWSSSEQuotaRejectedReason
+				return partial, failure
+			}
+			if !clientDisconnected && ctx.Err() == nil {
+				id := responseID
+				if id == "" {
+					id = "resp_" + uuid.NewString()
+				}
+				source, _ := json.Marshal(gin.H{"sequence_number": nextSequenceNumber, "error": gin.H{
+					"type": "rate_limit_error", "code": "usage_limit_reached", "message": "The usage limit has been reached",
+				}})
+				failed := buildOpenAIWSHTTPBridgeFailedEvent(id, originalModel, time.Now().Unix(), source, "")
+				flushBufferedStreamEvents("quota_failure")
+				MarkResponseCommitted(c)
+				emitStreamMessage(failed, true)
+				markOpenAIWSClientVisibleFailure(c, "response.failed", failed, &OpsUpstreamWSFailure{Phase: "upstream_event"})
+			}
+			upstreamTerminalEvent = "response.failed"
+			return partialResultWithUsage(), errors.New("upstream response failed: usage_limit_reached")
+		}
+
 		if eventType == "error" {
 			if flushEarlyEvents && len(bufferedStreamEvents) > 0 {
 				// Before metadata buffering this response was already committed.
@@ -1211,7 +1290,7 @@ readLoop:
 		}
 
 		commitResponseTurnState()
-		c.Data(http.StatusOK, "application/json", finalResponse)
+		c.Data(http.StatusOK, "application/json", stripOpenAISafetyReviewDetailsFromFailedResponseForClient(finalResponse))
 	} else {
 		flushStreamWriter(true)
 	}

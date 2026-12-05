@@ -171,6 +171,8 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		SMTPFrom:                                               settings.SMTPFrom,
 		SMTPFromName:                                           settings.SMTPFromName,
 		SMTPUseTLS:                                             settings.SMTPUseTLS,
+		EmailProvider:                                          settings.EmailProvider,
+		ResendAPIKeyConfigured:                                 settings.ResendAPIKeyConfigured,
 		TurnstileEnabled:                                       settings.TurnstileEnabled,
 		TurnstileSiteKey:                                       settings.TurnstileSiteKey,
 		TurnstileSecretKeyConfigured:                           settings.TurnstileSecretKeyConfigured,
@@ -423,6 +425,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		PelicanShowcaseEnabled:   settings.PelicanShowcaseEnabled,
 		PelicanShowcase:          settings.PelicanShowcase,
 		SubscriptionEnabled:      settings.SubscriptionEnabled,
+		APIKeyMultiGroupEnabled:  settings.APIKeyMultiGroupEnabled,
 
 		ModelPlazaEnabled:       settings.ModelPlazaEnabled,
 		ModelPlazaRequireAuth:   settings.ModelPlazaRequireAuth,
@@ -437,6 +440,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		AffiliateEnabled: settings.AffiliateEnabled,
 
 		AccountSchedulingThresholds:           settings.AccountSchedulingThresholds,
+		ErrorRequestsBalanceMode:              settings.ErrorRequestsBalanceMode,
 		AllowUserViewErrorRequests:            settings.AllowUserViewErrorRequests,
 		UsageShowLongContextBadge:             settings.UsageShowLongContextBadge,
 		UsageShowCacheRate:                    settings.UsageShowCacheRate,

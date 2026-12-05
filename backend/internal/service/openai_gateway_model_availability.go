@@ -4,8 +4,6 @@ import (
 	"context"
 	"strings"
 	"time"
-
-	"github.com/Wei-Shaw/sub2api/internal/config"
 )
 
 // DiagnoseModelAvailabilityForPlatform reports whether the requested model
@@ -39,8 +37,14 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 
 	platform = NormalizeOpenAICompatiblePlatform(platform)
 	queryGroupID := groupID
+	if primary, restricted := primaryOnlyGroupFromContext(ctx); restricted {
+		if groupID != nil && *groupID != primary {
+			return ModelAvailabilityDiagnosis{Complete: true}
+		}
+		queryGroupID = &primary
+	}
 	includeGrouped := false
-	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+	if simpleModeAccountScope(ctx, s.cfg) {
 		queryGroupID = nil
 		includeGrouped = true
 	}
@@ -58,7 +62,15 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 
 	diag := ModelAvailabilityDiagnosis{Complete: true}
 	now := time.Now()
+	var earliestRecovery time.Duration
+	// A supporting account with no persisted cooldown is waiting on a runtime
+	// filter (quota, RPM, window cost, ...) whose recovery time is unknown, so
+	// the pool-level hint must be omitted rather than inflated by a cooling peer.
+	hasUncooledCandidate := false
 	for i := range accounts {
+		if !accountAllowedByAPIKeyGroup(ctx, &accounts[i]) {
+			continue
+		}
 		diag.HasAccountsInPool = true
 		if isRetiredOpenAISubscriptionModel(&accounts[i], resolveOpenAIAccountUpstreamModelForRequest(&accounts[i], requestedModel, false)) {
 			diag.HasRetiredSubscriptionModel = true
@@ -67,6 +79,24 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 		// Keep old negative-cache records in the scheduler, not this verdict:
 		// otherwise another relay starts a new 30-minute cache near our expiry.
 		diag.recordAccount(&accounts[i], accounts[i].IsModelSupportedInGroup(groupID, requestedModel), now)
+		// Mirrors the per-candidate filter used during account selection
+		// (openai_account_scheduler.isAccountRequestCompatible): empty
+		// model_mapping accepts everything; otherwise the explicit / wildcard
+		// mapping must match.
+		if accounts[i].IsModelSupportedInGroup(groupID, requestedModel) {
+			diag.HasModelSupport = true
+			if remaining := accountCooldownRemaining(ctx, &accounts[i], requestedModel); remaining > 0 {
+				if earliestRecovery == 0 || remaining < earliestRecovery {
+					earliestRecovery = remaining
+				}
+			} else {
+				hasUncooledCandidate = true
+			}
+		}
 	}
+	if hasUncooledCandidate {
+		earliestRecovery = 0
+	}
+	diag.RetryAfterSeconds = ceilRetryAfterSeconds(earliestRecovery, DownstreamRetryAfterMaxSeconds(s.cfg))
 	return diag
 }

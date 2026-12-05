@@ -536,39 +536,35 @@ func (s *BillingService) initFallbackPricing() {
 		SupportsCacheBreakdown: false,
 	}
 
-	// Gemini 4 Argon (Google AI pricing: $2 input / $10 output / $0.10 cached
-	// input per MTok, promotional through 2026-11-30; official rates double to
-	// $4/$20/$0.20 from 2026-12-01). One rate covers every prompt length.
+	// Gemini 4 Argon (Google AI pricing: $4 input / $20 output / $0.20 cached
+	// input per MTok; Priority is 1.8x). One rate covers every prompt length.
 	// Antigravity's -high/-low/-medium aliases are matched below so unavailable
 	// remote pricing never records token-bearing requests at $0.
-	s.fallbackPrices["gemini-4-argon"] = &ModelPricing{
-		InputPricePerToken:     2e-6,
-		OutputPricePerToken:    10e-6,
-		CacheReadPricePerToken: 0.1e-6,
-		SupportsCacheBreakdown: false,
-	}
-
-	// Gemini 4 Carbon: introductory Google AI rates through 2026-11-30.
-	// From 2026-12-01 the published $2/$10/$0.10 per MTok rates double
-	// to $4/$20/$0.20. Only implicit caching is supported (no storage fee).
-	s.fallbackPrices["gemini-4-carbon"] = &ModelPricing{
-		InputPricePerToken:             2e-6,
-		OutputPricePerToken:            10e-6,
-		CacheReadPricePerToken:         0.1e-6,
-		InputPricePerTokenPriority:     3.6e-6,
-		OutputPricePerTokenPriority:    18e-6,
-		CacheReadPricePerTokenPriority: 0.18e-6,
-		SupportsCacheBreakdown:         false,
-	}
-
-	// Gemini 4 Argon Cyber Permissive (Vertex AI pricing: $4 input / $20 output /
-	// $0.20 cached input per MTok). The Gemini 4 Argon promotion does not apply.
-	s.fallbackPrices["gemini-4-argon-cyber-permissive"] = &ModelPricing{
+	s.fallbackPrices["gemini-4-argon"] = pricingWithPriorityMultiplier(&ModelPricing{
 		InputPricePerToken:     4e-6,
 		OutputPricePerToken:    20e-6,
 		CacheReadPricePerToken: 0.2e-6,
 		SupportsCacheBreakdown: false,
-	}
+	}, 1.8)
+
+	// Gemini 4 Carbon (Google AI pricing: $4 input / $20 output / $0.20 cached
+	// input per MTok; Priority is 1.8x). One rate covers every prompt length.
+	// Only implicit caching is supported (no storage fee).
+	s.fallbackPrices["gemini-4-carbon"] = pricingWithPriorityMultiplier(&ModelPricing{
+		InputPricePerToken:     4e-6,
+		OutputPricePerToken:    20e-6,
+		CacheReadPricePerToken: 0.2e-6,
+		SupportsCacheBreakdown: false,
+	}, 1.8)
+
+	// Gemini 4 Argon Cyber Permissive (Vertex AI pricing: $4 input / $20 output /
+	// $0.20 cached input per MTok; Priority is 1.8x).
+	s.fallbackPrices["gemini-4-argon-cyber-permissive"] = pricingWithPriorityMultiplier(&ModelPricing{
+		InputPricePerToken:     4e-6,
+		OutputPricePerToken:    20e-6,
+		CacheReadPricePerToken: 0.2e-6,
+		SupportsCacheBreakdown: false,
+	}, 1.8)
 
 	// Gemini 4 Hydrogen (Google AI pricing: $1.50 input / $7.50 output /
 	// $0.075 cached input per MTok; Priority is 1.8x). One rate covers every
@@ -579,6 +575,32 @@ func (s *BillingService) initFallbackPricing() {
 		CacheReadPricePerToken: 0.075e-6,
 		SupportsCacheBreakdown: false,
 	}, 1.8)
+
+	// Gemini 4 Neon / Neon Cyber, global USD rates (2026-11-29).
+	// https://cloud.google.com/model-garden/pricing
+	// Cache-write prices on that page take effect on 2027-01-12; the current
+	// model uses implicit caching, with no explicit write/storage charge.
+	s.fallbackPrices["gemini-4-neon"] = pricingWithPriorityMultiplier(&ModelPricing{
+		InputPricePerToken:     3e-6,
+		OutputPricePerToken:    15e-6,
+		CacheReadPricePerToken: 0.15e-6,
+		SupportsCacheBreakdown: false,
+	}, 1.8)
+	s.fallbackPrices["gemini-4-neon-cyber-permissive"] = s.fallbackPrices["gemini-4-neon"]
+
+	// Qwen4 Max, international USD rates, including its retired preview alias.
+	// https://www.alibabacloud.com/help/en/model-studio/qwen4-max
+	// Site-specific CNY numeric ledger prices belong in group/channel overrides.
+	s.fallbackPrices["qwen4-max"] = &ModelPricing{
+		InputPricePerToken:         1.5e-6,
+		OutputPricePerToken:        4.5e-6,
+		CacheReadPricePerToken:     0.075e-6,
+		CacheCreationPricePerToken: 1.875e-6,
+		CacheCreation5mPrice:       1.875e-6,
+		CacheCreation1hPrice:       3e-6,
+		SupportsCacheBreakdown:     true,
+	}
+	s.fallbackPrices["qwen4-max-preview"] = s.fallbackPrices["qwen4-max"]
 
 	// OpenAI GPT-5.4（业务指定价格）
 	s.fallbackPrices["gpt-5.4"] = &ModelPricing{
@@ -1235,7 +1257,7 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	if normalizeGeminiThinkingTierAlias(lastSegment(strings.TrimSpace(modelLower))) == "gemini-4-carbon" {
 		return s.fallbackPrices["gemini-4-carbon"]
 	}
-	// Cyber 变体不享受 Gemini 4 Argon 的优惠价，必须先于 "gemini-4-argon" 判。
+	// Cyber 变体按独立条目匹配，须先于 "gemini-4-argon" 判断。
 	if strings.Contains(modelLower, "gemini-4-argon-cyber") {
 		return s.fallbackPrices["gemini-4-argon-cyber-permissive"]
 	}
@@ -1244,6 +1266,14 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	}
 	if strings.Contains(modelLower, "gemini-4-hydrogen") {
 		return s.fallbackPrices["gemini-4-hydrogen"]
+	}
+	// Only known names/tiers inherit these cards; future models must not be
+	// silently billed at a different model's price.
+	switch name := normalizeGeminiThinkingTierAlias(lastSegment(strings.TrimSpace(modelLower))); name {
+	case "gemini-4-neon", "gemini-4-neon-cyber-permissive", "qwen4-max", "qwen4-max-preview":
+		return s.fallbackPrices[name]
+	case "qwen4_max":
+		return s.fallbackPrices["qwen4-max"]
 	}
 
 	// DeepSeek 系列：官方模型 V4 Pro/Flash（含 vision-exp）按各自价卡；
@@ -2349,6 +2379,61 @@ const (
 	defaultAudioTTSPricePerMillionChars = 15.0
 	defaultAudioSTTPricePerHour         = 0.10
 )
+
+func isDeepseekToolPricingPattern(pattern string) bool {
+	pattern = strings.ToLower(strings.TrimSpace(pattern))
+	for _, endpoint := range []string{"search", "fetch", "ocr", "asr", "tts"} {
+		if pattern == "deepseek-tools-"+endpoint {
+			return true
+		}
+	}
+	return false
+}
+
+// Standalone tools use DeepSeek's USD list prices. A configured per-request
+// price on the synthetic model is the price of one call, page, second or character.
+func (s *BillingService) calculateDeepseekToolCost(ctx context.Context, resolver *ModelPricingResolver, apiKey *APIKey, usage DeepseekToolsUsage, multiplier float64) (*CostBreakdown, error) {
+	cost := &CostBreakdown{BillingMode: string(BillingModePerRequest)}
+	if usage.Units <= 0 {
+		// Generic per-request pricing defaults an unspecified request count to one.
+		return cost, nil
+	}
+	var unitPrice float64
+	switch usage.Endpoint {
+	case "search", "fetch":
+		unitPrice = 0.75 / 1000
+	case "ocr":
+		unitPrice = 0.225 / 1000
+	case "asr":
+		unitPrice = 0.116 / 3600
+	case "tts":
+		unitPrice = 0.45 / 10000
+	default:
+		return nil, fmt.Errorf("unknown DeepSeek billing endpoint %q", usage.Endpoint)
+	}
+	if resolver != nil && apiKey != nil && apiKey.Group != nil {
+		model := usage.Model()
+		group := apiKey.Group
+		ctx = WithResolvedTargetPlatform(ctx, PlatformDeepseek)
+		pricing := matchGroupModelPricingModeForPlatform(group, model, BillingModePerRequest, PlatformDeepseek)
+		source := PricingSourceGroup
+		if pricing == nil {
+			pricing = resolver.lookupChannelPricingNormalized(ctx, group.ID, model)
+			source = PricingSourceChannel
+		}
+		if pricing != nil && pricing.BillingMode == BillingModePerRequest {
+			resolved := resolver.resolveConfiguredPricing(pricing, model, source)
+			return s.CalculateCostUnified(CostInput{
+				Ctx: ctx, Model: model, GroupID: &group.ID, Group: group,
+				RequestCount: usage.Units, SizeTier: "deepseek_" + usage.Endpoint,
+				RateMultiplier: multiplier, Resolver: resolver, Resolved: resolved,
+			})
+		}
+	}
+	cost.TotalCost = unitPrice * float64(usage.Units)
+	cost.ActualCost = cost.TotalCost * math.Max(0, multiplier)
+	return cost, nil
+}
 
 // CalculateWebSearchCost 计算 Codex alpha/search 网页搜索按次费用。
 // callCount: 搜索调用次数（每次请求为 1）

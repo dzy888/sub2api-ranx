@@ -4,7 +4,6 @@ package repository
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -14,9 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Uses only the harness's migrated disposable PostgreSQL container. testEntTx
-// rolls back accounts, usage, traces and probes together, even on assertion failure.
-func TestAccountPerformancePostgresWindowAndSuccessfulAverages(t *testing.T) {
+func TestAccountPerformancePostgresBilledTextWindow(t *testing.T) {
 	ctx := context.Background()
 	tx := testEntTx(t)
 	client := tx.Client()
@@ -30,116 +27,69 @@ func TestAccountPerformancePostgresWindowAndSuccessfulAverages(t *testing.T) {
 	since := now.Add(-60 * time.Minute)
 
 	type sample struct {
-		name        string
-		event       time.Time
-		recorded    time.Time
-		input       int
-		read        int
-		write       int
-		output      int
-		duration    int
-		ttft        int
-		traces      int
-		mutateTrace func(map[string]any)
+		name          string
+		at            time.Time
+		input, read   int
+		write, output int
+		duration      int
+		ttft          int
+		stream        bool
+		imageCount    int
+		slaExcluded   bool
 	}
 	add := func(s sample) {
 		t.Helper()
 		billingMode := "token"
-		row := &service.UsageLog{
+		inserted, err := usage.Create(ctx, &service.UsageLog{
 			UserID: user.ID, APIKeyID: key.ID, AccountID: account.ID,
 			RequestID: suffix + "-" + s.name, Model: "synthetic-performance",
 			InputTokens: s.input, CacheReadTokens: s.read, CacheCreationTokens: s.write,
 			OutputTokens: s.output, DurationMs: &s.duration, FirstTokenMs: &s.ttft,
-			Stream: true, RateMultiplier: 1, BillingMode: &billingMode, CreatedAt: s.recorded,
-		}
-		inserted, err := usage.Create(ctx, row)
+			Stream: s.stream, RateMultiplier: 1, BillingMode: &billingMode, CreatedAt: s.at,
+			ImageCount: s.imageCount, SLAExcluded: s.slaExcluded,
+		})
 		require.NoError(t, err)
 		require.True(t, inserted)
-		trace := map[string]any{
-			"version": 1, "started_at": s.event.Format(time.RFC3339Nano),
-			"outcome": "success", "status": 200, "body_complete": true,
-			"canceled": false, "truncated": false, "client_disconnect": false,
-			"downstream_error": false, "terminal": "completed",
-		}
-		if s.mutateTrace != nil {
-			s.mutateTrace(trace)
-		}
-		raw, err := json.Marshal(trace)
-		require.NoError(t, err)
-		for i := 0; i < s.traces; i++ {
-			_, err := tx.ExecContext(ctx, `INSERT INTO request_timing_details(usage_log_id,trace_id,created_at,detail) VALUES($1,$2::uuid,$3,$4::jsonb)`, row.ID, uuid.NewString(), s.recorded, string(raw))
-			require.NoError(t, err)
-		}
 	}
-	// Lower boundary is inclusive; completion/insert happens after event start.
-	add(sample{name: "inclusive-start-z", input: 25, read: 50, write: 25, event: since, recorded: since.Add(2 * time.Second), output: 100, duration: 2000, ttft: 500, traces: 1})
-	// RFC3339Nano and explicit timezone offset must work on PostgreSQL 14-18.
-	add(sample{name: "nanoseconds-offset", input: 100, read: 900, event: now.Add(-5 * time.Minute).Add(123456789 * time.Nanosecond).In(time.FixedZone("fixture", 9*3600)), recorded: now.Add(-4 * time.Minute), output: 400, duration: 4000, ttft: 1500, traces: 1})
-
 	for _, s := range []sample{
-		// Delayed insertion cannot pull an older event into the window.
-		{name: "before-window", event: since.Add(-time.Microsecond), traces: 1},
-		{name: "after-window", event: now.Add(time.Second), traces: 1},
-		{name: "failed", traces: 1, mutateTrace: func(d map[string]any) { d["outcome"] = "failed" }},
-		{name: "incomplete", traces: 1, mutateTrace: func(d map[string]any) { d["terminal"] = "incomplete" }},
-		{name: "body-incomplete", traces: 1, mutateTrace: func(d map[string]any) { d["body_complete"] = false }},
-		{name: "canceled", traces: 1, mutateTrace: func(d map[string]any) { d["canceled"] = true }},
-		{name: "ambiguous-traces", traces: 2},
-		{name: "missing-trace", traces: 0},
-		{name: "missing-time", traces: 1, mutateTrace: func(d map[string]any) { delete(d, "started_at") }},
-		{name: "invalid-time", traces: 1, mutateTrace: func(d map[string]any) { d["started_at"] = "unobserved" }},
+		{name: "inclusive-start", at: since, input: 25, read: 50, write: 25, output: 100, duration: 2000, ttft: 500, stream: true},
+		{name: "recent-stream", at: now.Add(-4 * time.Minute), input: 100, read: 900, output: 400, duration: 4000, ttft: 1500, stream: true},
+		{name: "inclusive-end", at: now, input: 100, output: 60, duration: 2000, ttft: 500},
+		{name: "before-window", at: since.Add(-time.Microsecond), read: 999, output: 999, duration: 1000, stream: true},
+		{name: "after-window", at: now.Add(time.Microsecond), read: 999, output: 999, duration: 1000, stream: true},
+		{name: "image", at: now, read: 999, output: 999, duration: 1000, imageCount: 1},
+		{name: "sla-excluded", at: now, read: 999, output: 999, duration: 1000, slaExcluded: true},
+		{name: "zero-prompt", at: now},
+		{name: "negative-input", at: now, input: -1, read: 10},
+		{name: "negative-read", at: now, input: 10, read: -1},
+		{name: "negative-write", at: now, input: 10, read: 10, write: -1},
 	} {
-		if s.event.IsZero() {
-			s.event = now.Add(-time.Minute)
-		}
-		s.recorded = now.Add(-time.Second)
-		if s.event.After(now) {
-			s.recorded = s.event.Add(time.Second)
-		}
-		s.input, s.read = 1, 999
-		s.output, s.duration, s.ttft = 9000, 1000, 900
-		add(s)
-	}
-
-	// Cache samples have their own validity: no prompt or negative buckets are unknown.
-	// Zero output keeps these records out of the TPS/TTFT samples above.
-	for _, s := range []sample{
-		{name: "zero-prompt"},
-		{name: "negative-input", input: -1, read: 10},
-		{name: "negative-read", input: 10, read: -1},
-		{name: "negative-write", input: 10, read: 10, write: -1},
-	} {
-		s.event, s.recorded, s.traces = now.Add(-time.Minute), now, 1
 		add(s)
 	}
 
 	metrics, err := readAccountPerformance(ctx, tx, []int64{account.ID, empty.ID}, now)
-	require.NoError(t, err, "execute production metrics SQL against migrated PostgreSQL")
+	require.NoError(t, err)
 	got := metrics[account.ID]
-	// The canceled sample completed (body_complete, terminal=completed); clients
-	// close the connection after a terminal event, so canceled alone must not
-	// disqualify it. Cache rate pools tokens over the official definition.
 	require.Equal(t, 3, got.CacheSamples)
 	require.NotNil(t, got.AvgCachePercent)
-	require.InDelta(t, 1949.0/2100.0*100, *got.AvgCachePercent, 0.00001, "token-pooled cache reads, not the per-request mean")
+	require.InDelta(t, 950.0/1200*100, *got.AvgCachePercent, 0.00001)
 	require.Equal(t, 3, got.TPSSamples)
-	require.Equal(t, 3, got.TTFTSamples)
+	require.Equal(t, 2, got.TTFTSamples)
 	require.NotNil(t, got.AvgTPS)
 	require.NotNil(t, got.AvgTTFTMs)
-	require.InDelta(t, (100.0/2+400.0/4+9000.0/1000)/3, *got.AvgTPS, 0.00001, "arithmetic mean of per-request throughput, not pooled tokens/duration")
-	require.InDelta(t, (500.0+1500+900)/3, *got.AvgTTFTMs, 0.00001)
-	require.Nil(t, got.DegradationPercent, "no quality probes is unknown, never 0%%")
+	require.InDelta(t, (50.0+100+30)/3, *got.AvgTPS, 0.00001)
+	require.InDelta(t, 1000, *got.AvgTTFTMs, 0.00001)
+	require.Nil(t, got.DegradationPercent)
 	require.Zero(t, got.QualitySamples)
 	require.Equal(t, since, got.WindowStart)
 	require.Equal(t, now, got.WindowEnd)
-	require.Nil(t, metrics[empty.ID].AvgCachePercent)
-	require.Zero(t, metrics[empty.ID].CacheSamples)
-	require.Nil(t, metrics[empty.ID].AvgTPS)
-	require.Nil(t, metrics[empty.ID].AvgTTFTMs)
-	require.Nil(t, metrics[empty.ID].DegradationPercent)
+	missing := metrics[empty.ID]
+	require.Nil(t, missing.AvgCachePercent)
+	require.Zero(t, missing.CacheSamples)
+	require.Nil(t, missing.AvgTPS)
+	require.Nil(t, missing.AvgTTFTMs)
+	require.Nil(t, missing.DegradationPercent)
 
-	// Priority scheduling must consume exactly the existing account metrics,
-	// independent of its public model and financial window.
 	for _, model := range []string{"synthetic-performance", "other-public-model"} {
 		signals, readErr := usage.ReadPrioritySchedulingSignals(ctx, service.PrioritySchedulingQuery{AccountIDs: []int64{account.ID, empty.ID}, Model: model, UsageSince: now.Add(-15 * time.Minute), UsageUntil: now})
 		require.NoError(t, readErr)
@@ -149,7 +99,6 @@ func TestAccountPerformancePostgresWindowAndSuccessfulAverages(t *testing.T) {
 		}
 	}
 
-	// A saved global window immediately changes both latency sample sets.
 	_, err = tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES($1,'15') ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`, service.SettingKeyAccountPerformanceWindowMinutes)
 	require.NoError(t, err)
 	metrics, err = readAccountPerformance(ctx, tx, []int64{account.ID}, now)
@@ -157,19 +106,17 @@ func TestAccountPerformancePostgresWindowAndSuccessfulAverages(t *testing.T) {
 	got = metrics[account.ID]
 	require.Equal(t, now.Add(-15*time.Minute), got.WindowStart)
 	require.Equal(t, 2, got.TPSSamples)
-	require.Equal(t, 2, got.TTFTSamples)
-	require.InDelta(t, (100.0/2+9000.0/1000)/2, *got.AvgTPS, 0.00001)
-	require.InDelta(t, (1500.0+900)/2, *got.AvgTTFTMs, 0.00001)
+	require.Equal(t, 1, got.TTFTSamples)
+	require.InDelta(t, 65, *got.AvgTPS, 0.00001)
+	require.InDelta(t, 1500, *got.AvgTTFTMs, 0.00001)
 	require.Equal(t, 2, got.CacheSamples)
-	require.InDelta(t, 1899.0/2000.0*100, *got.AvgCachePercent, 0.00001)
+	require.InDelta(t, 900.0/1100*100, *got.AvgCachePercent, 0.00001)
 
-	// Measured zero is included even without TPS output; all-cache is valid 100%.
-	add(sample{name: "measured-zero", input: 100, event: now, recorded: now, traces: 1})
-	add(sample{name: "all-cache", read: 200, event: now, recorded: now, traces: 1})
+	add(sample{name: "all-cache", at: now, read: 200})
 	metrics, err = readAccountPerformance(ctx, tx, []int64{account.ID}, now)
 	require.NoError(t, err)
-	require.Equal(t, 4, metrics[account.ID].CacheSamples)
-	require.InDelta(t, 2099.0/2300.0*100, *metrics[account.ID].AvgCachePercent, 0.00001)
+	require.Equal(t, 3, metrics[account.ID].CacheSamples)
+	require.InDelta(t, 1100.0/1300*100, *metrics[account.ID].AvgCachePercent, 0.00001)
 }
 
 func TestAccountPerformancePostgresCompletedQualityProbeRounds(t *testing.T) {

@@ -33,6 +33,9 @@ func (h *SettingHandler) auditSettingsUpdate(c *gin.Context, before *service.Sys
 
 func diffSettings(before *service.SystemSettings, after *service.SystemSettings, beforeAuthSourceDefaults *service.AuthSourceDefaultSettings, afterAuthSourceDefaults *service.AuthSourceDefaultSettings, req UpdateSettingsRequest) []string {
 	changed := make([]string, 0, 20)
+	if before.ErrorRequestsBalanceMode != after.ErrorRequestsBalanceMode {
+		changed = append(changed, service.SettingKeyErrorRequestsBalanceMode)
+	}
 	if !reflect.DeepEqual(before.SmartOpsHiddenMenuItems, after.SmartOpsHiddenMenuItems) {
 		changed = append(changed, "smart_ops_hidden_menu_items")
 	}
@@ -115,6 +118,12 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if req.SMTPPassword != "" {
 		changed = append(changed, "smtp_password")
 	}
+	if before.EmailProvider != after.EmailProvider {
+		changed = append(changed, "email_provider")
+	}
+	if req.ResendAPIKey != "" {
+		changed = append(changed, "resend_api_key")
+	}
 	if before.SMTPFrom != after.SMTPFrom {
 		changed = append(changed, "smtp_from_email")
 	}
@@ -123,6 +132,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if before.SMTPUseTLS != after.SMTPUseTLS {
 		changed = append(changed, "smtp_use_tls")
+	}
+	if before.ResendAPIKeyConfigured != after.ResendAPIKeyConfigured || req.ResendAPIKeyChanged {
+		changed = append(changed, "resend_api_key")
 	}
 	if before.TurnstileEnabled != after.TurnstileEnabled {
 		changed = append(changed, "turnstile_enabled")

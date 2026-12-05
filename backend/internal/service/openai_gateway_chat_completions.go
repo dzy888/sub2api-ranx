@@ -154,7 +154,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	account = latest
 	// Alias normalization must follow the payload shape: Responses-shaped
 	// Chat requests may bypass the typed converter and go straight upstream.
-	isResponsesShape := !gjson.GetBytes(body, "messages").Exists() && gjson.GetBytes(body, "input").Exists()
+	isResponsesShape := chatUsesResponsesShape(body)
 	effortPath := "reasoning_effort"
 	if isResponsesShape {
 		effortPath = "reasoning.effort"
@@ -169,6 +169,12 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if err := CheckUpstreamModeration(ctx, c, account); err != nil {
 		return nil, err
 	}
+	if isResponsesShape {
+		if err := s.checkDeepSeekChatBridge(ctx, c, account, body, APIProtocolResponses, defaultMappedModel); err != nil {
+			return nil, rejectGatewayRequest(c, writeChatCompletionsError, err.Error(), err)
+		}
+	}
+	body = filterDeepSeekRequest(body, account)
 	rememberOpenCodeInboundBody(c, body)
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
@@ -234,9 +240,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		return s.forwardChatCompletionsViaNativeAnthropic(ctx, c, account, body, defaultMappedModel)
 	case APIProtocolChatCompletions:
 		if convertResponsesShape {
-			chatBody, err := s.convertResponsesShapedChatBody(body)
+			chatBody, err := s.convertResponsesShapedChatBody(body, account)
 			if err != nil {
-				return nil, err
+				return nil, rejectGatewayRequest(c, writeChatCompletionsError, err.Error(), err)
 			}
 			return s.forwardAsRawChatCompletions(ctx, c, account, chatBody, defaultMappedModel)
 		}
@@ -256,10 +262,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	// 1. Parse Chat Completions request
 	var chatReq apicompat.ChatCompletionsRequest
 	if err := parseChatRequestForBridge(body, account.Platform, &chatReq); err != nil {
+		message := "Failed to parse request body"
 		if account.Platform == PlatformKimi {
-			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			message = err.Error()
 		}
-		return nil, fmt.Errorf("parse chat completions request: %w", err)
+		return nil, rejectGatewayRequest(c, writeChatCompletionsError, message, fmt.Errorf("parse chat completions request: %w", err))
 	}
 	originalModel := chatReq.Model
 	clientStream := chatReq.Stream
@@ -269,8 +276,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
 	if err := validateGPT61CompatRequest(body, upstreamModel); err != nil {
-		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return nil, err
+		return nil, rejectGatewayRequest(c, writeChatCompletionsError, err.Error(), err)
 	}
 
 	promptCacheKey = strings.TrimSpace(promptCacheKey)
@@ -335,8 +341,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		// ChatCompletionsToResponses always sets Stream=true (upstream always streams).
 		chatReq.Model = upstreamModel
 		responsesReq, err = chatCompletionsToResponses(s.cfg, &chatReq)
+		if err == nil && supportsDeepSeekFileIDs(account) {
+			err = apicompat.PreserveChatToolFileIDs(&chatReq, responsesReq, false)
+		}
 		if err != nil {
-			return nil, fmt.Errorf("convert chat completions to responses: %w", err)
+			return nil, rejectGatewayRequest(c, writeChatCompletionsError, err.Error(), fmt.Errorf("convert chat completions to responses: %w", err))
 		}
 		responsesReq.Model = upstreamModel
 		normalizeResponsesRequestServiceTier(responsesReq)
@@ -543,6 +552,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			)
 			return s.forwardAsRawChatCompletionsWithStartTime(ctx, c, account, body, defaultMappedModel, startTime)
 		}
+		if completeErrorBody && IsUpstreamContextRejection(resp.StatusCode, respBody) {
+			return nil, writeContextRejection(c, resp.StatusCode, true, "", nil)
+		}
 		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
 		}
@@ -555,6 +567,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		result, handleErr = s.handleChatStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime, len(body))
 	} else {
 		result, handleErr = s.handleChatBufferedStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime)
+	}
+	if result != nil && errors.Is(handleErr, errGatewayContextRejection) {
+		result.SLAExcluded = true
 	}
 	stampOpenAIResponsesUpstreamEndpoint(c, result)
 
@@ -850,6 +865,10 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", clientMsg)
 			return nil, fmt.Errorf("openai cyber_policy: %s", msg)
 		}
+		if explicitContextWindowError(payload) {
+			rejection := writeContextRejection(c, resp.StatusCode, true, account.Platform, payload)
+			return &OpenAIForwardResult{RequestID: requestID, Usage: usage, Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel, Duration: time.Since(startTime)}, rejection
+		}
 		message := openAICompatFailedResponseMessage(finalResponse)
 		if openAIStreamFailedEventShouldFailover(payload, message) {
 			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payload, message, upstreamModel, resp.Header)
@@ -1121,6 +1140,10 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 					// finalizeStream 的 [DONE] 同样发不出去，统一抑制。
 					clientDisconnected = true
 				}
+				return true
+			}
+			if explicitContextWindowError(payloadBytes) {
+				streamNonFailoverErr = writeContextRejection(c, resp.StatusCode, true, account.Platform, payloadBytes)
 				return true
 			}
 			shouldFailover := openAIStreamFailedEventShouldFailover(payloadBytes, message)
@@ -1505,6 +1528,11 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 // writeChatCompletionsError writes an error response in OpenAI Chat Completions format.
 func writeChatCompletionsError(c *gin.Context, statusCode int, errType, message string) {
 	MarkResponseCommitted(c)
+	if gatewayErrorStreamStarted(c) {
+		_, _ = fmt.Fprint(c.Writer, buildChatStreamErrorSSE(errType, message))
+		c.Writer.Flush()
+		return
+	}
 	c.JSON(statusCode, gin.H{
 		"error": gin.H{
 			"type":    errType,

@@ -16,6 +16,7 @@ import (
 
 // AnthropicRequest is the request body for POST /v1/messages.
 type AnthropicRequest struct {
+	DeepSeekRequestFields
 	Model       string             `json:"model"`
 	MaxTokens   int                `json:"max_tokens"`
 	System      json.RawMessage    `json:"system,omitempty"` // string or []AnthropicContentBlock
@@ -114,18 +115,21 @@ func (b AnthropicContentBlock) MarshalJSON() ([]byte, error) {
 
 // AnthropicImageSource describes the source data for an image content block.
 type AnthropicImageSource struct {
-	Type      string `json:"type"` // "base64"
+	FileID    string `json:"file_id,omitempty"`
+	Type      string `json:"type"` // "base64", "url", "text" or "file"
 	MediaType string `json:"media_type"`
 	Data      string `json:"data"`
+	URL       string `json:"url,omitempty"`
 }
 
 // AnthropicTool describes a tool available to the model.
 type AnthropicTool struct {
-	Type         string                 `json:"type,omitempty"` // e.g. "web_search_20250305" for server tools
-	Name         string                 `json:"name"`
-	Description  string                 `json:"description,omitempty"`
-	InputSchema  json.RawMessage        `json:"input_schema,omitempty"` // JSON Schema object
-	CacheControl *AnthropicCacheControl `json:"cache_control,omitempty"`
+	deepSeekDeclaration json.RawMessage
+	Type                string                 `json:"type,omitempty"` // e.g. "web_search_20250305" for server tools
+	Name                string                 `json:"name"`
+	Description         string                 `json:"description,omitempty"`
+	InputSchema         json.RawMessage        `json:"input_schema,omitempty"` // JSON Schema object
+	CacheControl        *AnthropicCacheControl `json:"cache_control,omitempty"`
 	// DeferLoading marks a tool Claude Code reveals through ToolSearch.
 	DeferLoading bool `json:"defer_loading,omitempty"`
 }
@@ -206,6 +210,11 @@ type AnthropicCacheCreation struct {
 	Ephemeral1hInputTokens *int `json:"ephemeral_1h_input_tokens,omitempty"`
 }
 
+// AnthropicOutputTokensDetails is Anthropic's usage.output_tokens_details.
+type AnthropicOutputTokensDetails struct {
+	ThinkingTokens int `json:"thinking_tokens"`
+}
+
 // AnthropicUsage holds token counts in Anthropic format.
 type AnthropicUsage struct {
 	InputTokens              int                     `json:"input_tokens"`
@@ -213,6 +222,9 @@ type AnthropicUsage struct {
 	CacheCreationInputTokens int                     `json:"cache_creation_input_tokens"`
 	CacheReadInputTokens     int                     `json:"cache_read_input_tokens"`
 	CacheCreation            *AnthropicCacheCreation `json:"cache_creation,omitempty"`
+	// OutputTokensDetails breaks output_tokens down. thinking_tokens is a
+	// subset of output_tokens, which stays the billed total.
+	OutputTokensDetails *AnthropicOutputTokensDetails `json:"output_tokens_details,omitempty"`
 	// Anthropic-compatible providers can also expose their native OpenAI-style
 	// total/cache fields. Preserve them so callers can normalize provider totals
 	// into Anthropic's mutually-exclusive billing buckets.
@@ -330,6 +342,7 @@ type AnthropicDelta struct {
 
 // ResponsesRequest is the request body for POST /v1/responses.
 type ResponsesRequest struct {
+	DeepSeekRequestFields
 	PromptCacheOptions json.RawMessage     `json:"prompt_cache_options,omitempty"`
 	Model              string              `json:"model"`
 	Instructions       string              `json:"instructions,omitempty"`
@@ -354,6 +367,22 @@ type ResponsesRequest struct {
 	Stop json.RawMessage `json:"stop,omitempty"`
 }
 
+// DeepSeekRequestFields have the same object representation in all three protocols.
+type DeepSeekRequestFields struct {
+	SafetyCheck json.RawMessage `json:"safety_check,omitempty"`
+	Title       json.RawMessage `json:"title,omitempty"`
+}
+
+func (f DeepSeekRequestFields) objects() DeepSeekRequestFields {
+	if raw := bytes.TrimSpace(f.Title); len(raw) == 0 || raw[0] != '{' {
+		f.Title = nil
+	}
+	if raw := bytes.TrimSpace(f.SafetyCheck); len(raw) == 0 || raw[0] != '{' {
+		f.SafetyCheck = nil
+	}
+	return f
+}
+
 // ResponsesReasoning configures reasoning effort in the Responses API.
 type ResponsesReasoning struct {
 	Effort  string `json:"effort"`            // "low" | "medium" | "high" | "xhigh"
@@ -369,6 +398,7 @@ type ResponsesText struct {
 // ResponsesInputItem is one item in the Responses API input array.
 // The Type field determines which other fields are populated.
 type ResponsesInputItem struct {
+	FileID string `json:"file_id,omitempty"`
 	// Common
 	Type string `json:"type,omitempty"` // "message" for role-based messages
 
@@ -394,13 +424,20 @@ func (i *ResponsesInputItem) UnmarshalJSON(data []byte) error {
 	type alias ResponsesInputItem
 	var wire struct {
 		*alias
-		Output json.RawMessage `json:"output"`
+		Arguments json.RawMessage `json:"arguments"`
+		Output    json.RawMessage `json:"output"`
 	}
 
 	*i = ResponsesInputItem{}
 	wire.alias = (*alias)(i)
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
+	}
+
+	if args := bytes.TrimSpace(wire.Arguments); len(args) > 0 && !bytes.Equal(args, []byte("null")) {
+		if err := json.Unmarshal(args, &i.Arguments); err != nil {
+			i.Arguments = string(args)
+		}
 	}
 
 	output := bytes.TrimSpace(wire.Output)
@@ -432,11 +469,12 @@ type ResponsesContentPart struct {
 
 // ResponsesTool describes a tool in the Responses API.
 type ResponsesTool struct {
-	Type        string          `json:"type"` // "function" | "custom" | "web_search" | "x_search" | "local_shell" etc.
-	Name        string          `json:"name,omitempty"`
-	Description string          `json:"description,omitempty"`
-	Parameters  json.RawMessage `json:"parameters,omitempty"`
-	Strict      *bool           `json:"strict,omitempty"`
+	deepSeekDeclaration json.RawMessage
+	Type                string          `json:"type"` // "function" | "custom" | "web_search" | "x_search" | "local_shell" etc.
+	Name                string          `json:"name,omitempty"`
+	Description         string          `json:"description,omitempty"`
+	Parameters          json.RawMessage `json:"parameters,omitempty"`
+	Strict              *bool           `json:"strict,omitempty"`
 	// type=tool_search: "client" means the caller executes the search.
 	Execution string `json:"execution,omitempty"`
 
@@ -458,6 +496,10 @@ func (t *ResponsesTool) UnmarshalJSON(data []byte) error {
 	var name string
 	if err := json.Unmarshal(data, &name); err == nil {
 		*t = ResponsesTool{Type: "custom", Name: name}
+		return nil
+	}
+	if typ, name, decl := deepSeekToolDeclaration(data); decl != nil {
+		*t = ResponsesTool{Type: typ, Name: name, deepSeekDeclaration: decl}
 		return nil
 	}
 	type alias ResponsesTool
@@ -809,6 +851,7 @@ type ResponsesStreamEvent struct {
 
 // ChatCompletionsRequest is the request body for POST /v1/chat/completions.
 type ChatCompletionsRequest struct {
+	DeepSeekRequestFields
 	PromptCacheOptions  json.RawMessage    `json:"prompt_cache_options,omitempty"`
 	Model               string             `json:"model"`
 	Messages            []ChatMessage      `json:"messages"`
@@ -883,6 +926,7 @@ type ChatContentPart struct {
 	Text                  string          `json:"text,omitempty"`
 	ImageURL              *ChatImageURL   `json:"image_url,omitempty"`
 	File                  *ChatFile       `json:"file,omitempty"`
+	FileID                string          `json:"file_id,omitempty"`
 }
 
 // ChatImageURL contains the URL for an image content part.
@@ -900,8 +944,12 @@ type ChatFile struct {
 
 // ChatTool describes a tool available to the model.
 type ChatTool struct {
-	Type     string        `json:"type"` // "function" | "web_search" | "code_execution" | "x_search"
-	Function *ChatFunction `json:"function,omitempty"`
+	deepSeekDeclaration json.RawMessage
+	Type                string        `json:"type"` // "function" | "web_search" | "code_execution" | "x_search" | "deepseek_web_search" | "deepseek_read_url"
+	Function            *ChatFunction `json:"function,omitempty"`
+	// Name is the tool name for name-carrying server tools such as the DeepSeek
+	// extensions ("deepseek_web_search" / "deepseek_read_url").
+	Name string `json:"name,omitempty"`
 
 	// type=x_search
 	AllowedXHandles          []string `json:"allowed_x_handles,omitempty"`

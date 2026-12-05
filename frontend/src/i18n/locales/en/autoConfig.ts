@@ -1,4 +1,5 @@
 export default {
+  rpm: { label: 'RPM limit', hint: 'Written to OpenAI OAuth accounts by initial configuration. Defaults to 200; 0 disables. Applies only to newly created or imported accounts while initial configuration is enabled; existing accounts are unchanged.', invalid: 'RPM limit must be an integer from 0 to 10000' },
   apikeyDisposition: {
     timerSource: 'OAuth initial configuration action',
     superseded: 'Account changed or the paired close did not execute; automatic action skipped',
@@ -68,9 +69,9 @@ export default {
   "hint": "The probe branch retains its confirmation policy. HTTP 429 pressure only starts the independent tests below; it never proves a wrong answer or directly changes account concurrency.",
   "conditions": "Conditions",
   "conditionsRequired": "Select 429 evidence or enable candy confirmation tests.",
-  "candyRetest": "Run two immediate candy tests and require two confirmed wrong answers",
+  "candyRetest": "Run two immediate candy tests. Both must return a wrong answer or HTTP 429 from the tested account.",
   "probeEvent": "Degradation {percent}% ≥ {threshold}% · {samples} conclusive rounds",
-  "candyEvent": "{model} candy confirmation · {wrong}/2 wrong answers",
+  "candyEvent": "{model} candy confirmation · {wrong} wrong answers, {rateLimited} rate-limited answers",
   "upstream429": "Excessive 429 errors",
   "upstreamErrorThreshold": "Upstream error threshold (%)",
   "upstream429ShareThreshold": "429 share of error responses (%)",

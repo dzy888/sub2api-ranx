@@ -1220,7 +1220,10 @@ func normalizeGroupModelPricing(platform string, pricing []ChannelModelPricing) 
 			return nil, infraerrors.New(http.StatusBadRequest, "GROUP_MODEL_PRICING_MODELS_REQUIRED", "group model pricing entry requires at least one model")
 		}
 	}
-	if err := validatePricingEntries(out); err != nil {
+	if err := validatePricingModelPatterns(out, platform); err != nil {
+		return nil, err
+	}
+	if err := validatePricingEntryFields(out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -1505,9 +1508,18 @@ func (s *adminServiceImpl) AdminUpdateAPIKeySettings(ctx context.Context, keyID 
 			}
 		}
 
+		if apiKey.GroupID != nil && *apiKey.GroupID == *groupID {
+			fields.GroupID = false
+		}
 		gid := *groupID
+		ids := []int64{gid}
+		for _, saved := range apiKey.ConfiguredGroupIDs() {
+			if (apiKey.GroupID == nil || saved != *apiKey.GroupID) && saved != gid {
+				ids = append(ids, saved)
+			}
+		}
 		apiKey.GroupID = &gid
-		apiKey.GroupIDs = []int64{gid}
+		apiKey.GroupIDs = ids
 		apiKey.Group = group
 
 		// 专属标准分组：使用事务保证「添加分组权限」与「更新 API Key」的原子性
