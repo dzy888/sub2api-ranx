@@ -144,9 +144,35 @@ func isOpenAIAccount(account *Account) bool {
 	return account != nil && (account.Platform == PlatformOpenAI || account.Platform == PlatformGrok)
 }
 
+func (s *ConcurrencyService) observeOpenAIConcurrency429(ctx context.Context, account *Account, headers http.Header, body []byte) {
+	// Explicit quota failures and request-scoped overload have their own policies.
+	if isOpenAIQuotaExhaustedResponse(body) || isOpenAITerminalQuotaExhaustedResponse(body) ||
+		isOpenAIRequestScopedCapacityResponse(http.StatusTooManyRequests, headers, body) {
+		return
+	}
+	cache, ok := s.cache.(interface {
+		BackoffAccountConcurrency(context.Context, int64, int, time.Duration) error
+	})
+	if !ok {
+		return
+	}
+	delay := 5 * time.Second
+	if advice, ok := parseUpstreamRetryAfterDelay(headers, body); ok && advice > delay {
+		delay = advice
+	}
+	stateCtx, cancel := openAIAccountStateContext(ctx)
+	defer cancel()
+	if err := cache.BackoffAccountConcurrency(stateCtx, account.ID, account.Concurrency, delay); err != nil {
+		slog.WarnContext(stateCtx, "upstream concurrency backoff update failed", "account_id", account.ID, "error", err)
+	}
+}
+
 // handleOpenAIAccountUpstreamError expects canonicalModel to be the model used
 // for scheduling after applying account mapping exactly once.
 func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte, canonicalModel ...string) (shouldDisable bool) {
+	if s != nil && s.concurrencyService != nil && account != nil && account.Platform == PlatformOpenAI && statusCode == http.StatusTooManyRequests {
+		s.concurrencyService.observeOpenAIConcurrency429(ctx, account, headers, responseBody)
+	}
 	if s != nil {
 		var disabledOn429 bool
 		ctx, disabledOn429 = s.rateLimitService.maybeDisableOpenAISchedulingOn429(ctx, account, statusCode, headers)

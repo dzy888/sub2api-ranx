@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
@@ -266,6 +267,11 @@ func testOpenAIWSHTTPBridgeExplicitInterrupt(t *testing.T, upstreamCompletes boo
 
 // Opt-in so unit tests do not depend on a locally installed Codex binary.
 func TestOpenAIWSHTTPBridgeCodexCLINextTurn(t *testing.T) {
+	t.Run("Interrupted", func(t *testing.T) { testOpenAIWSHTTPBridgeCodexCLI(t, false) })
+	t.Run("PersistentHistory", func(t *testing.T) { testOpenAIWSHTTPBridgeCodexCLI(t, true) })
+}
+
+func testOpenAIWSHTTPBridgeCodexCLI(t *testing.T, persistent bool) {
 	cli := os.Getenv("SUB2API_TEST_CODEX_BIN")
 	if cli == "" {
 		t.Skip("set SUB2API_TEST_CODEX_BIN to run the local Codex fixture")
@@ -273,6 +279,7 @@ func TestOpenAIWSHTTPBridgeCodexCLINextTurn(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
 	var initial, next, upgrades atomic.Int32
+	history := make(chan []byte, 8)
 	started, canceled := make(chan struct{}, 1), make(chan struct{}, 1)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
@@ -281,6 +288,21 @@ func TestOpenAIWSHTTPBridgeCodexCLINextTurn(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
+		if persistent {
+			if !strings.Contains(string(body), "fixture-history-") {
+				_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture_prefill\",\"output\":[]}}\n\n")
+				return
+			}
+			select {
+			case history <- body:
+			case <-r.Context().Done():
+				return
+			}
+			id := fmt.Sprintf("resp_history_%d", initial.Add(1))
+			item := fmt.Sprintf(`{"type":"message","id":"msg_%s","role":"assistant","status":"completed","content":[{"type":"output_text","text":"fixture-answer-%s","annotations":[]}]}`, id, id)
+			_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":%q}}\n\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":%s}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":%q,\"output\":[%s],\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n", id, item, id, item)
+			return
+		}
 		if strings.Contains(string(body), "fixture-second-turn") {
 			next.Add(1)
 			_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_second\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n")
@@ -315,6 +337,12 @@ func TestOpenAIWSHTTPBridgeCodexCLINextTurn(t *testing.T) {
 	svc.httpUpstream = &loopbackBridgeUpstream{client: upstream.Client(), url: upstream.URL}
 	account := passthroughLifecycleAccount()
 	account.Extra["openai_apikey_responses_websockets_v2_mode"] = OpenAIWSIngressModeHTTPBridge
+	if persistent {
+		cfg.Gateway.OpenAIWS.OAuthEnabled = true
+		account.Type = AccountTypeOAuth
+		account.Credentials = map[string]any{"access_token": "fixture-token"}
+		account.Extra["openai_oauth_responses_websockets_v2_mode"] = OpenAIWSIngressModeHTTPBridge
+	}
 	gateway, gatewayDone := startPassthroughLifecycleServerWithHooks(t, ctx, svc, account, func(*gin.Context) *OpenAIWSIngressHooks {
 		upgrades.Add(1)
 		return nil
@@ -331,35 +359,43 @@ func TestOpenAIWSHTTPBridgeCodexCLINextTurn(t *testing.T) {
 		}
 	}()
 	root := t.TempDir()
-	cmd := exec.CommandContext(ctx, cli, "app-server",
-		"-c", `model_provider="fixture"`, "-c", `model="gpt-5.4"`,
-		"-c", `model_providers.fixture.name="fixture"`,
-		"-c", `model_providers.fixture.base_url="`+gateway.URL+`/v1"`,
-		"-c", `model_providers.fixture.supports_websockets=true`,
-		"-c", `model_providers.fixture.env_key="FIXTURE_TOKEN"`,
-		"-c", "features.plugins=false", "-c", "check_for_update_on_startup=false")
-	cmd.Stderr = os.Stderr
-	cmd.Dir = root
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + root, "CODEX_HOME=" + root, "FIXTURE_TOKEN=local-only", "NO_PROXY=127.0.0.1"}
-	stdin, err := cmd.StdinPipe()
-	require.NoError(t, err)
-	stdout, err := cmd.StdoutPipe()
-	require.NoError(t, err)
-	require.NoError(t, cmd.Start())
-	defer func() { cancel(); _ = cmd.Wait() }()
-	events := make(chan string, 32)
-	go func() {
-		defer close(events)
-		scanner := bufio.NewScanner(stdout)
-		scanner.Buffer(make([]byte, 4096), 1024*1024)
-		for scanner.Scan() {
-			select {
-			case events <- scanner.Text():
-			case <-ctx.Done():
-				return
+	launch := func() (io.WriteCloser, <-chan string, func()) {
+		processCtx, stop := context.WithCancel(ctx)
+		t.Cleanup(stop)
+		cmd := exec.CommandContext(processCtx, cli, "app-server",
+			"-c", `model_provider="fixture"`, "-c", `model="gpt-5.4"`,
+			"-c", `model_providers.fixture.name="fixture"`,
+			"-c", `model_providers.fixture.base_url="`+gateway.URL+`/v1"`,
+			"-c", `model_providers.fixture.supports_websockets=true`,
+			"-c", `model_providers.fixture.env_key="FIXTURE_TOKEN"`,
+			"-c", "features.plugins=false", "-c", "check_for_update_on_startup=false")
+		cmd.Stderr = os.Stderr
+		cmd.Dir = root
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + root, "CODEX_HOME=" + root, "FIXTURE_TOKEN=local-only", "NO_PROXY=127.0.0.1"}
+		stdin, err := cmd.StdinPipe()
+		require.NoError(t, err)
+		stdout, err := cmd.StdoutPipe()
+		require.NoError(t, err)
+		require.NoError(t, cmd.Start())
+		var stopped sync.Once
+		shutdown := func() { stopped.Do(func() { stop(); _ = cmd.Wait() }) }
+		t.Cleanup(shutdown)
+		events := make(chan string, 32)
+		go func() {
+			defer close(events)
+			scanner := bufio.NewScanner(stdout)
+			scanner.Buffer(make([]byte, 4096), 1024*1024)
+			for scanner.Scan() {
+				select {
+				case events <- scanner.Text():
+				case <-processCtx.Done():
+					return
+				}
 			}
-		}
-	}()
+		}()
+		return stdin, events, shutdown
+	}
+	stdin, events, shutdown := launch()
 	var pending []string
 	wait := func(match func(string) bool) string {
 		t.Helper()
@@ -399,9 +435,12 @@ func TestOpenAIWSHTTPBridgeCodexCLINextTurn(t *testing.T) {
 		require.False(t, gjson.Get(result, "error").Exists(), "%s", result)
 		return result
 	}
-	rpc(1, "initialize", map[string]any{"clientInfo": map[string]string{"name": "fixture", "version": "1"}})
-	rpc(0, "initialized", nil)
-	thread := gjson.Get(rpc(2, "thread/start", map[string]any{"cwd": root, "ephemeral": true}), "result.thread.id").String()
+	initialize := func() {
+		rpc(1, "initialize", map[string]any{"clientInfo": map[string]string{"name": "fixture", "version": "1"}})
+		rpc(0, "initialized", nil)
+	}
+	initialize()
+	thread := gjson.Get(rpc(2, "thread/start", map[string]any{"cwd": root, "ephemeral": !persistent}), "result.thread.id").String()
 	require.NotEmpty(t, thread)
 	start := func(id int, text string) string {
 		return gjson.Get(rpc(id, "turn/start", map[string]any{"threadId": thread, "input": []any{map[string]any{"type": "text", "text": text, "text_elements": []any{}}}}), "result.turn.id").String()
@@ -412,6 +451,37 @@ func TestOpenAIWSHTTPBridgeCodexCLINextTurn(t *testing.T) {
 			return gjson.Get(event, "method").String() == "turn/completed" && gjson.Get(event, "params.turn.id").String() == turn
 		})
 		return gjson.Get(event, "params.turn.status").String()
+	}
+	if persistent {
+		checkHistory := func(id int, text string, want ...string) {
+			t.Helper()
+			require.Equal(t, "completed", status(start(id, text)))
+			select {
+			case body := <-history:
+				var got []string
+				for _, item := range gjson.GetBytes(body, "input").Array() {
+					for _, part := range item.Get("content").Array() {
+						if value := part.Get("text").String(); strings.HasPrefix(value, "fixture-") {
+							got = append(got, item.Get("role").String()+":"+value)
+						}
+					}
+				}
+				require.Equal(t, want, got, "fixture input: %s", gjson.GetBytes(body, "input").Raw)
+			case <-ctx.Done():
+				t.Fatal("missing upstream history request")
+			}
+		}
+		checkHistory(3, "fixture-history-one", "user:fixture-history-one")
+		checkHistory(4, "fixture-history-two", "user:fixture-history-one", "assistant:fixture-answer-resp_history_1", "user:fixture-history-two")
+		shutdown()
+		stdin, events, _ = launch()
+		pending = nil
+		initialize()
+		resumed := rpc(2, "thread/resume", map[string]any{"threadId": thread})
+		require.Equal(t, thread, gjson.Get(resumed, "result.thread.id").String())
+		checkHistory(3, "fixture-history-three", "user:fixture-history-one", "assistant:fixture-answer-resp_history_1", "user:fixture-history-two", "assistant:fixture-answer-resp_history_2", "user:fixture-history-three")
+		require.EqualValues(t, 3, initial.Load())
+		return
 	}
 	first := start(3, "fixture-first-turn")
 waitForUpstream:

@@ -51,6 +51,60 @@ func TestLiveLeaseReplacesRegularSlotsAndCountsTowardLimits(t *testing.T) {
 	require.True(t, accountAcquired)
 }
 
+func TestAccountConcurrencyRampAndSharedBackoff(t *testing.T) {
+	server := miniredis.RunT(t)
+	now := time.Unix(1700000000, 0)
+	server.SetTime(now)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	newCache := func() *concurrencyCache {
+		cache := NewConcurrencyCache(client, 15, 60).(*concurrencyCache)
+		cache.rampAccounts = map[int64]struct{}{96: {}}
+		return cache
+	}
+	first, second := newCache(), newCache()
+	ctx := context.Background()
+	check := func(c *concurrencyCache, account int64, request string, want bool) {
+		t.Helper()
+		got, err := c.AcquireAccountSlot(ctx, account, 5, request)
+		require.NoError(t, err)
+		require.Equal(t, want, got, request)
+	}
+	for _, id := range []string{"a", "b", "c", "d"} {
+		check(first, 96, id, true)
+	}
+	check(second, 96, "e", false)
+	server.SetTime(now.Add(2 * time.Second))
+	check(second, 96, "e", true)
+	check(second, 96, "f", false)
+	require.NoError(t, first.BackoffAccountConcurrency(ctx, 96, 5, 8*time.Second))
+	require.NoError(t, second.BackoffAccountConcurrency(ctx, 96, 5, time.Second))
+	for _, id := range []string{"a", "b", "c", "d", "e"} {
+		require.NoError(t, first.ReleaseAccountSlot(ctx, 96, id))
+	}
+	server.SetTime(now.Add(10 * time.Second))
+	check(second, 96, "g", false)
+	check(second, 97, "unconfigured", true)
+	server.SetTime(now.Add(11 * time.Second))
+	check(second, 96, "g", true)
+	check(first, 96, "h", true)
+	check(first, 96, "i", false)
+	server.SetTime(now.Add(13 * time.Second))
+	check(first, 96, "i", true)
+	check(second, 96, "j", true)
+	server.SetTime(now.Add(15 * time.Second))
+	check(second, 96, "k", true)
+	check(first, 96, "l", false)
+	for _, id := range []string{"g", "h", "i", "j", "k"} {
+		require.NoError(t, first.ReleaseAccountSlot(ctx, 96, id))
+	}
+	server.SetTime(now.Add(45 * time.Second))
+	for _, id := range []string{"m", "n", "o", "p"} {
+		check(first, 96, id, true)
+	}
+	check(second, 96, "q", false)
+}
+
 func TestLiveLeaseExpiresWithoutRefresh(t *testing.T) {
 	redisServer := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})

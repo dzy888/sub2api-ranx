@@ -32,6 +32,13 @@ func ProvideConcurrencyCache(rdb *redis.Client, cfg *config.Config, db *sql.DB) 
 	}
 	base := NewConcurrencyCacheWithAPIKeyTTL(rdb, cfg.Gateway.ConcurrencySlotTTLMinutes, waitTTLSeconds, apiKeySlotTTLSeconds)
 	if cfg.Runtime.RegionalConcurrencyFile == "" {
+		if ids := cfg.Gateway.OpenAIConcurrencyRampAccountIDs; len(ids) > 0 {
+			cache := base.(*concurrencyCache)
+			cache.rampAccounts = make(map[int64]struct{}, len(ids))
+			for _, id := range ids {
+				cache.rampAccounts[id] = struct{}{}
+			}
+		}
 		return base, nil
 	}
 	return provideRegionalConcurrencyCache(base, rdb, db, cfg)

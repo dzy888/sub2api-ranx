@@ -189,6 +189,36 @@ func TestBPSRequestPoolSessionLeasePinsScopeAndKeepsGroupsSeparate(t *testing.T)
 	foreign.Release()
 }
 
+func TestBPSRequestPoolBalancesRetainedSessionBindings(t *testing.T) {
+	bpsStaticTestPool(t, func(context.Context, string) error { return nil })
+	SetBPSStaticProxyRecords([]BPSStaticProxy{
+		{ID: 1, URL: "http://one.invalid:8080"},
+		{ID: 2, URL: "http://two.invalid:8080"},
+	})
+	ids := []int64{1, 2}
+	SetBPSStaticRequestGroups(map[int64][]int64{300: ids})
+	WarmBPSPools(t.Context(), 0, 1)
+
+	busy, err := AcquireBPSStaticRequestLease(t.Context(), 300, ids[:1])
+	require.NoError(t, err)
+	t.Cleanup(busy.Release)
+	assigned := make(map[int64]int)
+	for i := 0; i < 7; i++ {
+		scope := fmt.Sprintf("session-%d", i)
+		lease, err := AcquireBPSStaticSessionRequestLease(t.Context(), scope, 300, ids)
+		require.NoError(t, err)
+		proxyID := lease.ProxyID
+		assigned[proxyID]++
+		lease.Release()
+
+		reused, err := AcquireBPSStaticSessionRequestLease(t.Context(), scope, 300, ids)
+		require.NoError(t, err)
+		reused.Release()
+		require.Equal(t, proxyID, reused.ProxyID)
+	}
+	require.Equal(t, map[int64]int{1: 3, 2: 4}, assigned)
+}
+
 func TestBPSRequestPoolSessionLeaseRebindsOnlyAfterActiveRequestCloses(t *testing.T) {
 	bpsStaticTestPool(t, func(context.Context, string) error { return nil })
 	records := []BPSStaticProxy{{ID: 1, URL: "http://one.invalid:8080"}, {ID: 2, URL: "http://two.invalid:8080"}}

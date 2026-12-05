@@ -27,8 +27,9 @@ type BPSStaticProxy struct {
 	ExpiresAt *time.Time
 }
 type bpsRequestAccount struct {
-	active map[string]int
-	last   string
+	active   map[string]int
+	bindings map[string]int
+	last     string
 }
 type bpsRequestSession struct {
 	node     string
@@ -69,7 +70,7 @@ func SetBPSStaticProxyRecords(records []BPSStaticProxy) {
 	m.bpsRequests.refreshedAt = now
 	for key, binding := range m.bpsRequests.sessions {
 		if binding.active == 0 && (now.Sub(binding.lastUsed) >= bpsSessionIdleTTL || urls[binding.node] == "") {
-			delete(m.bpsRequests.sessions, key)
+			m.deleteBPSRequestSessionLocked(key, binding)
 		}
 	}
 	m.bpsStatic = urls
@@ -90,13 +91,13 @@ func SetBPSStaticRequestGroups(groups map[int64][]int64) {
 	m.bpsRequests.groups = next
 	for id, a := range m.bpsRequests.accounts {
 		if _, ok := next[id]; !ok {
-			if len(a.active) == 0 {
-				delete(m.bpsRequests.accounts, id)
-			}
 			for key, binding := range m.bpsRequests.sessions {
 				if key.accountID == id && binding.active == 0 {
-					delete(m.bpsRequests.sessions, key)
+					m.deleteBPSRequestSessionLocked(key, binding)
 				}
+			}
+			if len(a.active) == 0 {
+				delete(m.bpsRequests.accounts, id)
 			}
 		}
 	}
@@ -163,27 +164,31 @@ func (m *Manager) acquireBPSStaticRequestLease(ctx context.Context, accountID in
 		if binding.active > 0 {
 			return nil, bpsAcquisitionError(bpsSelectionError("session_draining", "bound proxy is unavailable while requests are active"), 0)
 		}
-		delete(m.bpsRequests.sessions, key)
+		m.deleteBPSRequestSessionLocked(key, binding)
 		binding = nil
 	}
 	if binding != nil && binding.active == 0 && now.Sub(binding.lastUsed) >= bpsSessionIdleTTL {
-		delete(m.bpsRequests.sessions, key)
+		m.deleteBPSRequestSessionLocked(key, binding)
 		binding = nil
 	}
 	var best string
 	if binding != nil {
 		best = binding.node
 	} else {
-		best = leastBusyBPSRequestExit(nodes, a)
+		// At capacity, use ordinary request balancing and keep existing bindings.
+		bindSession := scope != "" && len(m.bpsRequests.sessions) < bpsRequestMaxSessions
+		best = leastBusyBPSRequestExit(nodes, a, bindSession)
 		a.last = best
-		// Under exceptional cardinality, preserve existing bindings and still
-		// serve new requests through the authorized per-request pool.
-		if scope != "" && len(m.bpsRequests.sessions) < bpsRequestMaxSessions {
+		if bindSession {
 			if m.bpsRequests.sessions == nil {
 				m.bpsRequests.sessions = make(map[bpsRequestSessionKey]*bpsRequestSession)
 			}
+			if a.bindings == nil {
+				a.bindings = make(map[string]int)
+			}
 			binding = &bpsRequestSession{node: best}
 			m.bpsRequests.sessions[key] = binding
+			a.bindings[best]++
 		}
 	}
 	if binding != nil {
@@ -257,7 +262,20 @@ func RecheckBPSRequestPool(ctx context.Context) {
 	bpsStaticManager.warmBPSRequestGroups(ctx)
 }
 
-func leastBusyBPSRequestExit(nodes []string, account *bpsRequestAccount) string {
+func (m *Manager) deleteBPSRequestSessionLocked(key bpsRequestSessionKey, binding *bpsRequestSession) {
+	delete(m.bpsRequests.sessions, key)
+	if a := m.bpsRequests.accounts[key.accountID]; a != nil {
+		if a.bindings[binding.node] <= 1 {
+			delete(a.bindings, binding.node)
+		} else {
+			a.bindings[binding.node]--
+		}
+	}
+}
+
+// New bindings prefer the fewest existing sessions. Active leases break ties,
+// and the rotation cursor breaks complete ties for both forms of acquisition.
+func leastBusyBPSRequestExit(nodes []string, account *bpsRequestAccount, bindSession bool) string {
 	sort.Strings(nodes)
 	start := sort.SearchStrings(nodes, account.last)
 	if start < len(nodes) && nodes[start] == account.last {
@@ -266,6 +284,12 @@ func leastBusyBPSRequestExit(nodes []string, account *bpsRequestAccount) string 
 	best := nodes[start%len(nodes)]
 	for i := 1; i < len(nodes); i++ {
 		node := nodes[(start+i)%len(nodes)]
+		if bindSession && account.bindings[node] != account.bindings[best] {
+			if account.bindings[node] < account.bindings[best] {
+				best = node
+			}
+			continue
+		}
 		if account.active[node] < account.active[best] {
 			best = node
 		}

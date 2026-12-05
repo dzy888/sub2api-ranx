@@ -665,6 +665,9 @@ gateway:
   # Concurrency slot expiration time (minutes)
   # 并发槽位过期时间（分钟）
   concurrency_slot_ttl_minutes: 30
+  # OpenAI account IDs for gradual concurrency admission and shared upstream 429 cooldown.
+  # Applies to regular HTTP/Responses WS slots with the shared Redis authority.
+  openai_concurrency_ramp_account_ids: []
   # Dedicated expiration for regular API key concurrency slots (seconds).
   # 0 = inherit concurrency_slot_ttl_minutes (default; upgrading alone changes
   # nothing). Explicit values must be at least 30 seconds. Applies only to the

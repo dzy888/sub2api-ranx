@@ -116,6 +116,31 @@ var (
 
 		-- 检查是否达到并发上限
 		local count = redis.call('ZCARD', key) + redis.call('ZCARD', liveKey)
+		if KEYS[3] then
+			local ramp = KEYS[3]
+			local state = redis.call('HMGET', ramp, 'limit', 'next', 'pressure', 'cooldown')
+			local initial = math.min(maxConcurrency, 4)
+			local limit = math.min(maxConcurrency, tonumber(state[1]) or initial)
+			local nextStep = tonumber(state[2]) or (now + 2)
+			local pressure = tonumber(state[3]) or now
+			local cooldown = tonumber(state[4]) or 0
+			if now < cooldown then return {0, now} end
+			if now - pressure >= 30 then
+				limit = math.min(maxConcurrency, math.max(initial, count))
+				nextStep = now + 2
+				pressure = now
+			end
+			if count >= limit then
+				pressure = now
+				if now >= nextStep then
+					limit = math.min(maxConcurrency, limit + 2)
+					nextStep = now + 2
+				end
+			end
+			redis.call('HSET', ramp, 'limit', limit, 'next', nextStep, 'pressure', pressure)
+			redis.call('EXPIRE', ramp, 60)
+			maxConcurrency = limit
+		end
 		if count < maxConcurrency then
 			redis.call('ZADD', key, now, requestID)
 			redis.call('EXPIRE', key, ttl)
@@ -569,9 +594,10 @@ var (
 
 type concurrencyCache struct {
 	rdb                  *redis.Client
-	slotTTLSeconds       int // 槽位过期时间（秒）
-	waitQueueTTLSeconds  int // 等待队列过期时间（秒）
-	apiKeySlotTTLSeconds int // 普通 API Key 槽位独立过期时间（秒）；<=0 继承 slotTTLSeconds
+	slotTTLSeconds       int                // 槽位过期时间（秒）
+	waitQueueTTLSeconds  int                // 等待队列过期时间（秒）
+	apiKeySlotTTLSeconds int                // 普通 API Key 槽位独立过期时间（秒）；<=0 继承 slotTTLSeconds
+	rampAccounts         map[int64]struct{} // immutable after wiring
 }
 
 // NewConcurrencyCache 创建并发控制缓存
@@ -888,7 +914,11 @@ func (c *concurrencyCache) AcquireAccountSlot(ctx context.Context, accountID int
 	key := accountSlotKey(accountID)
 	// 时间戳在 Lua 脚本内使用 Redis TIME 命令获取，确保多实例时钟一致
 	ttl := c.accountSlotTTL()
-	result, now, err := runScriptInt64Pair(ctx, c.rdb, acquireScript, []string{key, liveAccountSlotKey(accountID)}, maxConcurrency, ttl, requestID)
+	keys := []string{key, liveAccountSlotKey(accountID)}
+	if _, enabled := c.rampAccounts[accountID]; enabled {
+		keys = append(keys, accountConcurrencyRampKey(accountID))
+	}
+	result, now, err := runScriptInt64Pair(ctx, c.rdb, acquireScript, keys, maxConcurrency, ttl, requestID)
 	if err != nil {
 		return false, err
 	}
@@ -897,6 +927,38 @@ func (c *concurrencyCache) AcquireAccountSlot(ctx context.Context, accountID int
 		c.touchActiveIndexAt(ctx, accountActiveIndexKey, accountID, now+int64(ttl))
 	}
 	return result == 1, nil
+}
+
+func accountConcurrencyRampKey(accountID int64) string {
+	return fmt.Sprintf("concurrency:ramp:account:%d", accountID)
+}
+
+var accountConcurrencyBackoffScript = redis.NewScript(`
+	redis.replicate_commands()
+	local key = KEYS[1]
+	local now = tonumber(redis.call('TIME')[1])
+	local state = redis.call('HMGET', key, 'limit', 'cooldown')
+	local previous = tonumber(state[2]) or 0
+	local untilTime = math.max(previous, now + tonumber(ARGV[1]))
+	local limit = math.min(tonumber(ARGV[2]), tonumber(state[1]) or 4)
+	if now >= previous then limit = math.max(1, math.floor(limit / 2)) end
+	redis.call('HSET', key, 'limit', limit, 'cooldown', untilTime,
+		'next', untilTime + 2, 'pressure', untilTime)
+	redis.call('EXPIRE', key, untilTime - now + 60)
+	return 1
+`)
+
+func (c *concurrencyCache) BackoffAccountConcurrency(ctx context.Context, accountID int64, maxConcurrency int, delay time.Duration) error {
+	if _, enabled := c.rampAccounts[accountID]; !enabled || maxConcurrency <= 0 {
+		return nil
+	}
+	// Round up, including the fractional Redis clock tick, so the account
+	// never resumes earlier than the requested delay.
+	seconds := int64(delay/time.Second) + 1
+	if delay%time.Second != 0 {
+		seconds++
+	}
+	return accountConcurrencyBackoffScript.Run(ctx, c.rdb, []string{accountConcurrencyRampKey(accountID)}, seconds, maxConcurrency).Err()
 }
 
 // RefreshAccountSlot 为仍在执行的请求续期账号槽位（心跳）。
