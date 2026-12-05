@@ -11,8 +11,8 @@ import (
 
 // openAICodexTurnStateHeader 是 Codex 的回合状态头。上游在响应头中铸造该
 // 不透明 blob，客户端在同一回合的后续请求中原样回带（codex-rs 侧从
-// /responses SSE、/responses/compact JSON 与 WS 握手三种响应中捕获，见
-// codex-api/src/sse/responses.rs 与 endpoint/compact.rs）。
+// /responses SSE 和 /responses/compact JSON 的 HTTP 响应头捕获，现代 WS
+// 使用 response.metadata；旧版 WS 也可能通过握手响应头返回）。
 const openAICodexTurnStateHeader = "x-codex-turn-state"
 
 // turn-state blob 是上游在"出站身份"（含 #5553 指纹收敛改写后的
@@ -188,43 +188,13 @@ func openAICodexTurnStateReplayKey(c *gin.Context, account *Account) string {
 }
 
 // bindOpenAICodexTurnStateReplay 记录本会话最近一次铸造的 turn-state。
-func (s *OpenAIGatewayService) bindOpenAICodexTurnStateReplay(c *gin.Context, account *Account, upstream http.Header) {
-	if s == nil || account == nil || upstream == nil || !account.UsesOpenAICodexProtocol() {
-		return
-	}
-	state := extractOpenAICodexTurnState(upstream)
-	if state == "" {
-		return
-	}
-	store := s.getOpenAIWSStateStore()
-	if store == nil {
-		return
-	}
-	key := openAICodexTurnStateReplayKey(c, account)
-	if key == "" {
-		return
-	}
-	store.BindSessionTurnState(0, key, state, s.openAIWSSessionStickyTTL())
+func (s *OpenAIGatewayService) bindOpenAICodexTurnStateReplay(_ *gin.Context, _ *Account, _ http.Header) {
+	// HTTP Responses follows the official per-turn lifecycle: the gateway forwards
+	// the upstream response header but does not persist it as a session replay hint.
 }
 
-// applyOpenAICodexTurnStateReplay 在出站请求缺少 turn-state 时补回本会话记录值。
-// 客户端自带时以客户端值为准（真实 Codex 的语义就是客户端持有 blob）。
-func (s *OpenAIGatewayService) applyOpenAICodexTurnStateReplay(c *gin.Context, account *Account, h http.Header) {
-	if s == nil || account == nil || h == nil || !account.UsesOpenAICodexProtocol() {
-		return
-	}
-	if strings.TrimSpace(h.Get(openAICodexTurnStateHeader)) != "" {
-		return
-	}
-	store := s.getOpenAIWSStateStore()
-	if store == nil {
-		return
-	}
-	key := openAICodexTurnStateReplayKey(c, account)
-	if key == "" {
-		return
-	}
-	if state, ok := store.GetSessionTurnState(0, key); ok && strings.TrimSpace(state) != "" {
-		h.Set(openAICodexTurnStateHeader, state)
-	}
+// applyOpenAICodexTurnStateReplay is retained as a compatibility seam for callers
+// and tests. Explicit client headers remain untouched; the gateway never invents
+// a turn-state value for a later HTTP turn.
+func (s *OpenAIGatewayService) applyOpenAICodexTurnStateReplay(_ *gin.Context, _ *Account, _ http.Header) {
 }

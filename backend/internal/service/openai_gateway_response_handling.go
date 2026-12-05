@@ -621,6 +621,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		if data, ok := extractOpenAISSEDataLine(line); ok {
 			dataBytes := []byte(data)
 			eventType := effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
+			// Codex keeps reading when the completion event has no response.
+			if eventType == "response.completed" && gjson.GetBytes(dataBytes, "response").Type == gjson.Null {
+				suppressCurrentEvent = true
+				return
+			}
 			regionalMeterObserveUsage(ctx, dataBytes, eventType)
 			if keepaliveEventDirect || forwardsKeepaliveDirect(eventType) {
 				keepaliveEventDirect = true

@@ -79,6 +79,9 @@ type OpenAIWSStateStore interface {
 	BindSessionTurnState(groupID int64, sessionHash, turnState string, ttl time.Duration)
 	GetSessionTurnState(groupID int64, sessionHash string) (string, bool)
 	DeleteSessionTurnState(groupID int64, sessionHash string)
+	BindSessionTurnStateForAccount(groupID, accountID int64, sessionHash, turnState string, ttl time.Duration)
+	GetSessionTurnStateForAccount(groupID, accountID int64, sessionHash string) (string, bool)
+	DeleteSessionTurnStateForAccount(groupID, accountID int64, sessionHash string)
 
 	BindSessionConn(groupID int64, sessionHash, connID string, ttl time.Duration)
 	GetSessionConn(groupID int64, sessionHash string) (string, bool)
@@ -350,7 +353,15 @@ func (s *defaultOpenAIWSStateStore) DeleteResponseConn(responseID string) {
 }
 
 func (s *defaultOpenAIWSStateStore) BindSessionTurnState(groupID int64, sessionHash, turnState string, ttl time.Duration) {
-	key := openAIWSSessionTurnStateKey(groupID, sessionHash)
+	s.bindSessionTurnState(groupID, 0, sessionHash, turnState, ttl)
+}
+
+func (s *defaultOpenAIWSStateStore) BindSessionTurnStateForAccount(groupID, accountID int64, sessionHash, turnState string, ttl time.Duration) {
+	s.bindSessionTurnState(groupID, accountID, sessionHash, turnState, ttl)
+}
+
+func (s *defaultOpenAIWSStateStore) bindSessionTurnState(groupID, accountID int64, sessionHash, turnState string, ttl time.Duration) {
+	key := openAIWSSessionTurnStateKeyForAccount(groupID, accountID, sessionHash)
 	state := strings.TrimSpace(turnState)
 	if key == "" || state == "" {
 		return
@@ -368,7 +379,15 @@ func (s *defaultOpenAIWSStateStore) BindSessionTurnState(groupID int64, sessionH
 }
 
 func (s *defaultOpenAIWSStateStore) GetSessionTurnState(groupID int64, sessionHash string) (string, bool) {
-	key := openAIWSSessionTurnStateKey(groupID, sessionHash)
+	return s.getSessionTurnState(groupID, 0, sessionHash)
+}
+
+func (s *defaultOpenAIWSStateStore) GetSessionTurnStateForAccount(groupID, accountID int64, sessionHash string) (string, bool) {
+	return s.getSessionTurnState(groupID, accountID, sessionHash)
+}
+
+func (s *defaultOpenAIWSStateStore) getSessionTurnState(groupID, accountID int64, sessionHash string) (string, bool) {
+	key := openAIWSSessionTurnStateKeyForAccount(groupID, accountID, sessionHash)
 	if key == "" {
 		return "", false
 	}
@@ -385,7 +404,15 @@ func (s *defaultOpenAIWSStateStore) GetSessionTurnState(groupID int64, sessionHa
 }
 
 func (s *defaultOpenAIWSStateStore) DeleteSessionTurnState(groupID int64, sessionHash string) {
-	key := openAIWSSessionTurnStateKey(groupID, sessionHash)
+	s.deleteSessionTurnState(groupID, 0, sessionHash)
+}
+
+func (s *defaultOpenAIWSStateStore) DeleteSessionTurnStateForAccount(groupID, accountID int64, sessionHash string) {
+	s.deleteSessionTurnState(groupID, accountID, sessionHash)
+}
+
+func (s *defaultOpenAIWSStateStore) deleteSessionTurnState(groupID, accountID int64, sessionHash string) {
+	key := openAIWSSessionTurnStateKeyForAccount(groupID, accountID, sessionHash)
 	if key == "" {
 		return
 	}
@@ -669,9 +696,16 @@ func normalizeOpenAIWSTTL(ttl time.Duration) time.Duration {
 }
 
 func openAIWSSessionTurnStateKey(groupID int64, sessionHash string) string {
+	return openAIWSSessionTurnStateKeyForAccount(groupID, 0, sessionHash)
+}
+
+func openAIWSSessionTurnStateKeyForAccount(groupID, accountID int64, sessionHash string) string {
 	hash := strings.TrimSpace(sessionHash)
 	if hash == "" {
 		return ""
+	}
+	if accountID > 0 {
+		return fmt.Sprintf("%d:%d:%s", groupID, accountID, hash)
 	}
 	return fmt.Sprintf("%d:%s", groupID, hash)
 }

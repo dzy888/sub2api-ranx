@@ -95,7 +95,7 @@ func (s *OpenAIGatewayService) invalidateOpenAIWSTurnStateAfterAdmissionFailure(
 			stateStore.DeleteResponseConn(responseID)
 		}
 		if sessionHash != "" {
-			stateStore.DeleteSessionTurnState(groupID, sessionHash)
+			stateStore.DeleteSessionTurnStateForAccount(groupID, accountID, sessionHash)
 			stateStore.DeleteSessionConn(groupID, sessionHash)
 		}
 	}

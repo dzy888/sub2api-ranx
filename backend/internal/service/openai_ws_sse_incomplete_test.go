@@ -74,6 +74,61 @@ func issue776Forward(t *testing.T, events []string, beforeClose func(*gin.Contex
 	return w, c, result, conn, err
 }
 
+func TestOpenAIWSSSEIgnoresEmptyCompletedEvents(t *testing.T) {
+	for _, empty := range []struct{ name, event string }{
+		{"missing", `{"type":"response.completed"}`},
+		{"null", `{"type":"response.completed","response":null}`},
+	} {
+		t.Run(empty.name, func(t *testing.T) {
+			t.Run("followed_by_completion", func(t *testing.T) {
+				w, _, result, _, err := issue776Forward(t, []string{
+					empty.event,
+					`{"type":"response.completed","response":{"id":"resp_valid","status":"completed"}}`,
+				}, nil)
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.Equal(t, http.StatusOK, w.Code)
+				require.Contains(t, w.Body.String(), `"id":"resp_valid"`)
+				require.NotContains(t, w.Body.String(), empty.event)
+			})
+			t.Run("followed_by_disconnect", func(t *testing.T) {
+				w, _, _, _, err := issue776Forward(t, []string{empty.event}, nil)
+				var incomplete *OpenAIWSSSEIncompleteError
+				require.ErrorAs(t, err, &incomplete)
+				require.False(t, incomplete.DownstreamCommitted)
+				require.Equal(t, http.StatusBadGateway, w.Code)
+			})
+		})
+	}
+}
+
+func TestOpenAIWSSSETurnStateMetadataBecomesHTTPHeader(t *testing.T) {
+	w, _, _, _, err := issue776Forward(t, []string{
+		`{"type":"response.metadata","headers":{"x-codex-turn-state":"invalid\r\nvalue"}}`,
+		`{"type":"response.metadata","headers":{"X-Codex-Turn-State":["first-state","ignored"],"authorization":"private"}}`,
+		`{"type":"response.metadata","headers":{"x-codex-turn-state":"second-state"}}`,
+		`{"type":"response.output_item.done","item":{"type":"compaction","encrypted_content":"mock-compact"}}`,
+		`{"type":"response.completed","response":{"id":"resp_compact","model":"gpt-5.1"}}`,
+	}, nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, "first-state", w.Result().Header.Get(openAIWSTurnStateHeader))
+	require.Empty(t, w.Result().Header.Get("Authorization"))
+	require.Contains(t, w.Body.String(), `"encrypted_content":"mock-compact"`)
+}
+
+func TestOpenAIWSSSETurnStateMetadataDiscardedOnIncompleteResponse(t *testing.T) {
+	w, _, _, _, err := issue776Forward(t, []string{
+		`{"type":"response.metadata","headers":{"x-codex-turn-state":"uncommitted-state"}}`,
+	}, nil)
+	var incomplete *OpenAIWSSSEIncompleteError
+	require.ErrorAs(t, err, &incomplete)
+	require.False(t, incomplete.DownstreamCommitted)
+	require.Equal(t, http.StatusBadGateway, w.Code)
+	require.Empty(t, w.Result().Header.Get(openAIWSTurnStateHeader))
+	require.NotContains(t, w.Body.String(), "uncommitted-state")
+}
+
 func TestOpenAIWSSSEIncompleteControlMetadataDoesNotCommitSuccess(t *testing.T) {
 	for _, events := range [][]string{nil, {issue776RateLimits}, {issue776RateLimits, issue776Metadata}} {
 		name := "zero_events"

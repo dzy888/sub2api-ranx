@@ -1,13 +1,18 @@
 package service
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -85,6 +90,365 @@ func TestProxyOpenAIWSHTTPBridgeSilentDisconnectBoundsDrain(t *testing.T) {
 	}
 }
 
+type loopbackBridgeUpstream struct {
+	httpUpstreamRecorder
+	client *http.Client
+	url    string
+}
+
+func (u *loopbackBridgeUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	local, err := http.NewRequestWithContext(req.Context(), req.Method, u.url+"/v1/responses", req.Body)
+	if err != nil {
+		return nil, err
+	}
+	return u.client.Do(local)
+}
+
+func TestProxyOpenAIWSHTTPBridgeDisconnectCancelsLoopbackSSE(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	disconnected := make(chan struct{})
+	upstreamCanceled := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+			close(upstreamCanceled)
+		case <-ctx.Done():
+		}
+	}))
+	defer server.Close()
+	defer cancel()
+	client := server.Client()
+	client.Timeout = 4 * time.Second
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: &loopbackBridgeUpstream{client: client, url: server.URL}}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	bridgeCtx := context.WithValue(ctx, openAIWSDisconnectKey{}, (<-chan struct{})(disconnected))
+	payload := []byte(`{"type":"response.create","model":"gpt-5","input":"hi"}`)
+	delivered := false
+	_, err := svc.proxyOpenAIWSHTTPBridgeTurn(bridgeCtx, c, &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, "sk-test", payload, len(payload), "gpt-5", "", "", "", "", 2, func(frame []byte) error {
+		if !delivered && gjson.GetBytes(frame, "type").String() == "response.output_text.delta" {
+			delivered = true
+			close(disconnected)
+		}
+		return nil
+	})
+	require.True(t, delivered)
+	require.ErrorIs(t, err, errOpenAIWSUsageDrainExpired)
+	select {
+	case <-upstreamCanceled:
+	case <-ctx.Done():
+		t.Fatal("loopback HTTP request remained open after the drain expired")
+	}
+}
+
+// Codex rust-v0.174.0 defines the interrupt acknowledgement on WebSocket.
+// Characterize what the bridge does when the HTTP upstream can only send SSE.
+func TestOpenAIWSHTTPBridgeExplicitInterruptWithLoopbackSSE(t *testing.T) {
+	t.Run("upstream_completes", func(t *testing.T) {
+		testOpenAIWSHTTPBridgeExplicitInterrupt(t, true)
+	})
+	t.Run("upstream_stays_open", func(t *testing.T) {
+		testOpenAIWSHTTPBridgeExplicitInterrupt(t, false)
+	})
+}
+
+func testOpenAIWSHTTPBridgeExplicitInterrupt(t *testing.T, upstreamCompletes bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	finish := make(chan struct{})
+	upstreamClosed := make(chan struct{})
+	const reconnectInput = "fresh request after interrupt"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if gjson.GetBytes(body, "input").String() == reconnectInput {
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_bridge_reconnected\",\"model\":\"gpt-5\",\"usage\":{\"input_tokens\":7,\"output_tokens\":2}}}\n\n")
+			return
+		}
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_bridge_interrupt\",\"model\":\"gpt-5\"}}\n\n"+
+			"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-finish:
+		case <-r.Context().Done():
+			close(upstreamClosed)
+			return
+		case <-ctx.Done():
+			return
+		}
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_bridge_interrupt\",\"model\":\"gpt-5\",\"usage\":{\"input_tokens\":11,\"output_tokens\":3}}}\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+			close(upstreamClosed)
+		case <-ctx.Done():
+		}
+	}))
+	defer upstream.Close()
+	defer cancel()
+	cfg := passthroughLifecycleConfig()
+	svc := newPassthroughLifecycleService(cfg, newStagedPassthroughConn())
+	svc.httpUpstream = &loopbackBridgeUpstream{client: upstream.Client(), url: upstream.URL}
+	account := passthroughLifecycleAccount()
+	account.Extra["openai_apikey_responses_websockets_v2_mode"] = OpenAIWSIngressModeHTTPBridge
+	settled := make(chan *OpenAIForwardResult, 1)
+	gateway, done := startPassthroughLifecycleServer(t, ctx, svc, account, &OpenAIWSIngressHooks{
+		AfterTurn: func(_ int, result *OpenAIForwardResult, _ error) { settled <- result },
+	})
+	defer gateway.Close()
+	client := dialPassthroughLifecycleClient(t, gateway)
+	defer func() { _ = client.CloseNow() }()
+	for _, event := range []string{"response.created", "response.output_text.delta"} {
+		frame, err := readPassthroughLifecycleFrame(t, client, 2*time.Second)
+		require.NoError(t, err)
+		require.Equal(t, event, gjson.GetBytes(frame, "type").String())
+	}
+	require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(`{"type":"response.interrupt","response_id":"resp_bridge_interrupt","mode":"discard_partial_items"}`)))
+	if upstreamCompletes {
+		close(finish)
+	}
+	readFrame := func(event string) []byte {
+		t.Helper()
+		frame, err := readPassthroughLifecycleFrame(t, client, 3*time.Second)
+		require.NoError(t, err)
+		require.Equal(t, event, gjson.GetBytes(frame, "type").String(), "%s", frame)
+		return frame
+	}
+	if upstreamCompletes {
+		frame := readFrame("response.completed")
+		require.Equal(t, "resp_bridge_interrupt", gjson.GetBytes(frame, "response.id").String())
+	}
+	ack := readFrame("response.interrupt.accepted")
+	require.Equal(t, "resp_bridge_interrupt", gjson.GetBytes(ack, "response_id").String())
+	if !upstreamCompletes {
+		frame := readFrame("response.incomplete")
+		require.Equal(t, "resp_bridge_interrupt", gjson.GetBytes(frame, "response.id").String())
+		require.Equal(t, "interrupted", gjson.GetBytes(frame, "response.incomplete_details.reason").String())
+		require.False(t, gjson.GetBytes(frame, "response.usage").Exists())
+	}
+	select {
+	case result := <-settled:
+		require.NotNil(t, result)
+		if upstreamCompletes {
+			require.Equal(t, 11, result.Usage.InputTokens)
+			require.Equal(t, 3, result.Usage.OutputTokens)
+		} else {
+			require.Empty(t, result.UpstreamTerminalEvent)
+			require.False(t, result.ObservedUsageOnError)
+		}
+	case <-ctx.Done():
+		t.Fatal("bridge did not settle the interrupted turn")
+	}
+	select {
+	case <-upstreamClosed:
+	case <-ctx.Done():
+		t.Fatal("bridge did not close the first SSE stream")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("bridge exited before the second turn: %v", err)
+	default:
+	}
+	require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5","input":"`+reconnectInput+`"}`)))
+	frame := readFrame("response.completed")
+	require.Equal(t, "resp_bridge_reconnected", gjson.GetBytes(frame, "response.id").String())
+}
+
+// Opt-in so unit tests do not depend on a locally installed Codex binary.
+func TestOpenAIWSHTTPBridgeCodexCLINextTurn(t *testing.T) {
+	cli := os.Getenv("SUB2API_TEST_CODEX_BIN")
+	if cli == "" {
+		t.Skip("set SUB2API_TEST_CODEX_BIN to run the local Codex fixture")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	var initial, next, upgrades atomic.Int32
+	started, canceled := make(chan struct{}, 1), make(chan struct{}, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if strings.Contains(string(body), "fixture-second-turn") {
+			next.Add(1)
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_second\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n")
+			return
+		}
+		if !strings.Contains(string(body), "fixture-first-turn") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		initial.Add(1)
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_first\"}}\n\n"+
+			"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+			select {
+			case canceled <- struct{}{}:
+			default:
+			}
+		case <-ctx.Done():
+		}
+	}))
+	defer upstream.Close()
+	defer cancel()
+	cfg := passthroughLifecycleConfig()
+	cfg.Gateway.OpenAIWS.IngressInterTurnIdleTimeoutSeconds = 15
+	svc := newPassthroughLifecycleService(cfg, newStagedPassthroughConn())
+	svc.httpUpstream = &loopbackBridgeUpstream{client: upstream.Client(), url: upstream.URL}
+	account := passthroughLifecycleAccount()
+	account.Extra["openai_apikey_responses_websockets_v2_mode"] = OpenAIWSIngressModeHTTPBridge
+	gateway, gatewayDone := startPassthroughLifecycleServerWithHooks(t, ctx, svc, account, func(*gin.Context) *OpenAIWSIngressHooks {
+		upgrades.Add(1)
+		return nil
+	})
+	defer gateway.Close()
+	go func() {
+		for {
+			select {
+			case err := <-gatewayDone:
+				fmt.Fprintf(os.Stderr, "Codex fixture gateway: %v\n", err)
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	root := t.TempDir()
+	cmd := exec.CommandContext(ctx, cli, "app-server",
+		"-c", `model_provider="fixture"`, "-c", `model="gpt-5.4"`,
+		"-c", `model_providers.fixture.name="fixture"`,
+		"-c", `model_providers.fixture.base_url="`+gateway.URL+`/v1"`,
+		"-c", `model_providers.fixture.supports_websockets=true`,
+		"-c", `model_providers.fixture.env_key="FIXTURE_TOKEN"`,
+		"-c", "features.plugins=false", "-c", "check_for_update_on_startup=false")
+	cmd.Stderr = os.Stderr
+	cmd.Dir = root
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + root, "CODEX_HOME=" + root, "FIXTURE_TOKEN=local-only", "NO_PROXY=127.0.0.1"}
+	stdin, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	stdout, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	defer func() { cancel(); _ = cmd.Wait() }()
+	events := make(chan string, 32)
+	go func() {
+		defer close(events)
+		scanner := bufio.NewScanner(stdout)
+		scanner.Buffer(make([]byte, 4096), 1024*1024)
+		for scanner.Scan() {
+			select {
+			case events <- scanner.Text():
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	var pending []string
+	wait := func(match func(string) bool) string {
+		t.Helper()
+		for i, event := range pending {
+			if match(event) {
+				pending = append(pending[:i], pending[i+1:]...)
+				return event
+			}
+		}
+		for {
+			select {
+			case event, ok := <-events:
+				require.True(t, ok, "Codex RPC output closed")
+				if match(event) {
+					return event
+				}
+				pending = append(pending, event)
+			case <-ctx.Done():
+				t.Fatalf("Codex RPC timed out (connections=%d initial=%d next=%d pending=%v)", upgrades.Load(), initial.Load(), next.Load(), pending)
+			}
+		}
+	}
+	rpc := func(id int, method string, params any) string {
+		t.Helper()
+		message := map[string]any{"method": method}
+		if params != nil {
+			message["params"] = params
+		}
+		if id != 0 {
+			message["id"] = id
+		}
+		require.NoError(t, json.NewEncoder(stdin).Encode(message))
+		if id == 0 {
+			return ""
+		}
+		result := wait(func(event string) bool { return gjson.Get(event, "id").Int() == int64(id) })
+		require.False(t, gjson.Get(result, "error").Exists(), "%s", result)
+		return result
+	}
+	rpc(1, "initialize", map[string]any{"clientInfo": map[string]string{"name": "fixture", "version": "1"}})
+	rpc(0, "initialized", nil)
+	thread := gjson.Get(rpc(2, "thread/start", map[string]any{"cwd": root, "ephemeral": true}), "result.thread.id").String()
+	require.NotEmpty(t, thread)
+	start := func(id int, text string) string {
+		return gjson.Get(rpc(id, "turn/start", map[string]any{"threadId": thread, "input": []any{map[string]any{"type": "text", "text": text, "text_elements": []any{}}}}), "result.turn.id").String()
+	}
+	status := func(turn string) string {
+		require.NotEmpty(t, turn)
+		event := wait(func(event string) bool {
+			return gjson.Get(event, "method").String() == "turn/completed" && gjson.Get(event, "params.turn.id").String() == turn
+		})
+		return gjson.Get(event, "params.turn.status").String()
+	}
+	first := start(3, "fixture-first-turn")
+waitForUpstream:
+	for {
+		select {
+		case <-started:
+			break waitForUpstream
+		case event, ok := <-events:
+			require.True(t, ok, "Codex RPC output closed")
+			pending = append(pending, event)
+			if gjson.Get(event, "method").String() == "turn/completed" {
+				t.Fatalf("turn ended before fixture started (connections=%d, event=%s)", upgrades.Load(), event)
+			}
+		case <-ctx.Done():
+			t.Fatalf("first turn never reached HTTP fixture (connections=%d, events=%v)", upgrades.Load(), pending)
+		}
+	}
+	rpc(4, "turn/interrupt", map[string]string{"threadId": thread, "turnId": first})
+	require.Equal(t, "interrupted", status(first))
+	select {
+	case <-canceled:
+	case <-ctx.Done():
+		t.Fatal("first upstream SSE request did not end")
+	}
+	connectionsBeforeNextTurn := upgrades.Load()
+	second := start(5, "fixture-second-turn")
+	require.Equal(t, "completed", status(second))
+	t.Logf("connections before next turn=%d total=%d, upstream first=%d next=%d",
+		connectionsBeforeNextTurn, upgrades.Load(), initial.Load(), next.Load())
+	require.EqualValues(t, 1, initial.Load())
+	require.EqualValues(t, 1, next.Load())
+	require.EqualValues(t, 1, connectionsBeforeNextTurn, "warmup and first turn should share a socket")
+	// The CLI owns its connection cache and may discard the socket on cancel.
+	// ExplicitInterruptWithLoopbackSSE asserts server-side reuse on both paths.
+	require.LessOrEqual(t, upgrades.Load(), connectionsBeforeNextTurn+1)
+}
+
 func TestPrepareOpenAIWSHTTPBridgeBodyStripsWSFields(t *testing.T) {
 	body, err := prepareOpenAIWSHTTPBridgeBody(nil, []byte(`{"type":"response.create","generate":true,"model":"gpt-5","stream":false,"previous_response_id":"resp_prev","input":"hi","sequence":900719925474099312345}`))
 	require.NoError(t, err)
@@ -137,7 +501,7 @@ func TestOpenAIWSHTTPBridgeAdmissionFailureClearsStickyState(t *testing.T) {
 	stateStore := NewOpenAIWSStateStore(nil)
 	require.NoError(t, stateStore.BindResponseAccount(context.Background(), groupID, responseID, accountID, time.Hour))
 	stateStore.BindResponseConn(responseID, "conn-bridge-rejected", time.Hour)
-	stateStore.BindSessionTurnState(groupID, sessionHash, "turn-bridge-rejected", time.Hour)
+	stateStore.BindSessionTurnStateForAccount(groupID, accountID, sessionHash, "turn-bridge-rejected", time.Hour)
 	stateStore.BindSessionConn(groupID, sessionHash, "conn-bridge-rejected", time.Hour)
 
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -179,7 +543,7 @@ func TestOpenAIWSHTTPBridgeAdmissionFailureClearsStickyState(t *testing.T) {
 	require.Zero(t, account)
 	_, ok := stateStore.GetResponseConn(responseID)
 	require.False(t, ok)
-	_, ok = stateStore.GetSessionTurnState(groupID, sessionHash)
+	_, ok = stateStore.GetSessionTurnStateForAccount(groupID, accountID, sessionHash)
 	require.False(t, ok)
 	_, ok = stateStore.GetSessionConn(groupID, sessionHash)
 	require.False(t, ok)
@@ -1680,6 +2044,16 @@ func TestProxyOpenAIWSHTTPBridgeTurnRequiresTerminalEvent(t *testing.T) {
 				"data: [DONE]\n\n",
 			wantFailover: true,
 		},
+		{
+			name:         "missing_response_then_eof_fails_over",
+			body:         "data: {\"type\":\"response.completed\"}\n\n",
+			wantFailover: true,
+		},
+		{
+			name:         "null_response_then_eof_fails_over",
+			body:         "data: {\"type\":\"response.completed\",\"response\":null}\n\n",
+			wantFailover: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1729,6 +2103,10 @@ func TestOpenAIWSHTTPBridgeRelaysSSEFramesAsWebSocketMessages(t *testing.T) {
 		`data: {"type":"response.created","response":{"id":"resp_bridge","model":"gpt-5"}}`,
 		"",
 		`data: {"type":"response.output_text.delta","response":{"id":"resp_bridge"},"delta":"ok"}`,
+		"",
+		`data: {"type":"response.completed"}`,
+		"",
+		`data: {"type":"response.completed","response":null}`,
 		"",
 		`data: {"type":"response.completed","response":{"id":"resp_bridge","model":"gpt-5","usage":{"input_tokens":3,"output_tokens":2}}}`,
 		"",

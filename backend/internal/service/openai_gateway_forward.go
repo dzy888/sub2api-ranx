@@ -1817,8 +1817,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
 				s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
 			}
-			// 捕获本回合的 sticky routing token，供同会话后续请求回放。
-			s.bindOpenAICodexTurnStateReplay(c, account, resp.Header)
+			// 官方 Codex 将 turn state 保存在 ModelClientSession 的当前 turn 内；
+			// HTTP 网关只透传响应头，不把它写入跨请求会话缓存。
 		} else if account.IsShadow() && account.ParentAccountID != nil {
 			notifyOpenAIAutoReset(*account.ParentAccountID)
 		}
@@ -2233,8 +2233,8 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 		// envelope. conversation_id is a ChatGPT-web marker, not Codex CLI.
 		applyCodexOutboundEnvelope(req.Header)
 		req.Header.Del("conversation_id")
-		// 真实 Codex 在后续回合回传上游下发的 sticky routing token。
-		s.applyOpenAICodexTurnStateReplay(c, account, req.Header)
+		// 官方 Codex 仅在当前 ModelClientSession/turn 内携带上游 turn state；
+		// 客户端显式提交的值已由原始请求头保留，此处不从跨请求缓存补注。
 	}
 
 	// Ensure required headers exist

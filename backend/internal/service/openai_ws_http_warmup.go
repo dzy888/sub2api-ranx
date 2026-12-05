@@ -22,11 +22,11 @@ type openAIWSHTTPWarmup struct {
 
 func openAIWSWarmupRefusal() error {
 	return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation,
-		"HTTP bridge supports only an initial empty generate=false warmup; no generation was sent", ErrOpenAIWSUnsupportedWarmup)
+		"HTTP bridge supports only an initial generate=false warmup with inline input; no generation was sent", ErrOpenAIWSUnsupportedWarmup)
 }
 
-// A non-generating empty prefill has no provider response/owner to publish.
-// Acknowledge it locally and retain only its bounded, same-socket defaults.
+// A non-generating prefill has no provider response or owner to publish.
+// Retain its bounded defaults and inline input on this socket only.
 func (w *openAIWSHTTPWarmup) accept(source []byte, model string, turn int, write func([]byte) error) (*OpenAIForwardResult, bool, error) {
 	generate := gjson.GetBytes(source, "generate")
 	if !generate.Exists() {
@@ -39,12 +39,12 @@ func (w *openAIWSHTTPWarmup) accept(source []byte, model string, turn int, write
 		return nil, false, nil
 	}
 	input := gjson.GetBytes(source, "input")
-	emptyInput := !input.Exists() || input.Type == gjson.Null || (input.IsArray() && len(input.Array()) == 0)
+	inlineInput := !input.Exists() || input.Type == gjson.Null || input.IsArray()
 	hasReference := func(field string) bool {
 		value := gjson.GetBytes(source, field)
 		return value.Exists() && value.Type != gjson.Null && (value.Type != gjson.String || value.String() != "")
 	}
-	if turn != 1 || len(source) > openAIWSHTTPWarmupLimit || !emptyInput ||
+	if turn != 1 || len(source) > openAIWSHTTPWarmupLimit || !inlineInput ||
 		hasReference("previous_response_id") || hasReference("conversation") || hasReference("prompt") {
 		return nil, true, openAIWSWarmupRefusal()
 	}
@@ -90,6 +90,22 @@ func (w *openAIWSHTTPWarmup) nextFrame(raw []byte, limit int64) ([]byte, error) 
 		}
 	}
 	if gjson.GetBytes(raw, "previous_response_id").String() == w.responseID {
+		var prefix, delta []json.RawMessage
+		for _, field := range []struct {
+			raw json.RawMessage
+			out *[]json.RawMessage
+		}{{previous["input"], &prefix}, {current["input"], &delta}} {
+			if len(field.raw) > 0 && json.Unmarshal(field.raw, field.out) != nil {
+				return nil, openAIWSWarmupRefusal()
+			}
+		}
+		if len(prefix) > 0 {
+			input, err := json.Marshal(append(prefix, delta...))
+			if err != nil {
+				return nil, err
+			}
+			current["input"] = input
+		}
 		delete(current, "previous_response_id")
 	}
 	next, err := json.Marshal(current)

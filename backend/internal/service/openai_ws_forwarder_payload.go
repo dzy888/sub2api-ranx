@@ -311,29 +311,30 @@ func (s *OpenAIGatewayService) buildOpenAIWSCreatePayload(reqBody map[string]any
 }
 
 func setOpenAIWSTurnMetadata(payload map[string]any, turnMetadata string) {
-	if len(payload) == 0 {
-		return
-	}
-	metadata := strings.TrimSpace(turnMetadata)
-	if metadata == "" {
+	setOpenAIWSClientMetadataField(payload, openAIWSTurnMetadataHeader, strings.TrimSpace(turnMetadata))
+}
+
+func setOpenAIWSClientMetadataField(payload map[string]any, key, value string) {
+	if len(payload) == 0 || value == "" {
 		return
 	}
 
 	switch existing := payload["client_metadata"].(type) {
 	case map[string]any:
-		existing[openAIWSTurnMetadataHeader] = metadata
+		if existing == nil {
+			existing = make(map[string]any, 1)
+		}
+		existing[key] = value
 		payload["client_metadata"] = existing
 	case map[string]string:
 		next := make(map[string]any, len(existing)+1)
 		for k, v := range existing {
 			next[k] = v
 		}
-		next[openAIWSTurnMetadataHeader] = metadata
+		next[key] = value
 		payload["client_metadata"] = next
 	default:
-		payload["client_metadata"] = map[string]any{
-			openAIWSTurnMetadataHeader: metadata,
-		}
+		payload["client_metadata"] = map[string]any{key: value}
 	}
 }
 

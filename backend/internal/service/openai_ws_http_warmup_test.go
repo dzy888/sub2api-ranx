@@ -15,7 +15,7 @@ func TestHTTPBridgeWarmupGuards(t *testing.T) {
 	for _, raw := range []string{
 		`{"generate":true,"generate":false,"input":[]}`,
 		`{"generate":"false","input":[]}`,
-		`{"generate":false,"input":[{"role":"user","content":"must not generate"}]}`,
+		`{"generate":false,"input":{"role":"user","content":"invalid inline input"}}`,
 		`{"generate":false,"input":[],"previous_response_id":"resp_foreign"}`,
 		`{"generate":false,"input":[],"conversation":"conv_foreign"}`,
 		`{"generate":false,"input":[],"prompt":{"id":"fixture"}}`,
@@ -51,6 +51,27 @@ func TestHTTPBridgeWarmupDefaultsAndForeignPointer(t *testing.T) {
 	require.Equal(t, "9007199254740993", gjson.GetBytes(next, "metadata.n").Raw)
 	require.False(t, gjson.GetBytes(next, "generate").Exists())
 	require.Nil(t, w.defaults)
+}
+
+func TestHTTPBridgeWarmupInlineInput(t *testing.T) {
+	for _, useAnchor := range []bool{true, false} {
+		var w openAIWSHTTPWarmup
+		result, handled, err := w.accept([]byte(`{"generate":false,"input":[{"role":"developer","content":"prefill"}]}`), "gpt-5.1", 1, func([]byte) error { return nil })
+		require.NoError(t, err)
+		require.True(t, handled)
+		followup := `{"type":"response.create","input":[{"role":"user","content":"delta"}]}`
+		if useAnchor {
+			followup = `{"type":"response.create","previous_response_id":"` + result.RequestID + `","input":[{"role":"user","content":"delta"}]}`
+		}
+		next, err := w.nextFrame([]byte(followup), 1<<20)
+		require.NoError(t, err)
+		require.False(t, gjson.GetBytes(next, "previous_response_id").Exists())
+		if useAnchor {
+			require.JSONEq(t, `[{"role":"developer","content":"prefill"},{"role":"user","content":"delta"}]`, gjson.GetBytes(next, "input").Raw)
+		} else {
+			require.JSONEq(t, `[{"role":"user","content":"delta"}]`, gjson.GetBytes(next, "input").Raw)
+		}
+	}
 }
 
 func TestHTTPBridgeWarmupOptionalNulls(t *testing.T) {

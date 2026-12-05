@@ -605,7 +605,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
 			s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
 		}
-		s.bindOpenAICodexTurnStateReplay(c, account, resp.Header)
 	} else if account.ParentAccountID != nil {
 		notifyOpenAIAutoReset(*account.ParentAccountID)
 	}
@@ -735,6 +734,12 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 
 	// 客户端回带的 x-codex-turn-state 若已知由其他账号铸造（failover 换号），
 	// 剥离后再出站（openai_codex_turn_state.go）。
+	if state, fromWSFrame := ctx.Value(openAIWSHTTPBridgeTurnStateKey{}).(string); fromWSFrame {
+		req.Header.Del(openAIWSTurnStateHeader)
+		if state != "" {
+			req.Header.Set(openAIWSTurnStateHeader, state)
+		}
+	}
 	s.guardOpenAICodexTurnStateEcho(c, account, req.Header)
 	if err := s.applyOpenAICodexTicket(ctx, account, extractOpenAICodexTicketModel(body), req.Header); err != nil {
 		return nil, err
@@ -830,7 +835,6 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 		// conversation_id is a ChatGPT-web-only marker for this wire.
 		applyCodexOutboundEnvelope(req.Header)
 		req.Header.Del("conversation_id")
-		s.applyOpenAICodexTurnStateReplay(c, account, req.Header)
 	}
 
 	if req.Header.Get("content-type") == "" {
@@ -2560,6 +2564,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 			dataBytes := []byte(data)
 			trimmedData := strings.TrimSpace(data)
 			rawEventType := effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
+			// Codex keeps reading when the completion event has no response.
+			if rawEventType == "response.completed" && gjson.GetBytes(dataBytes, "response").Type == gjson.Null {
+				suppressCurrentEvent = true
+				continue
+			}
 			observer.ObserveOpenAI(dataBytes, rawEventType)
 			if needModelReplace {
 				line = s.replaceModelInSSELine(line, mappedModel, originalModel)
