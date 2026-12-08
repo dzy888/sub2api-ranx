@@ -21,7 +21,9 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
+	"github.com/Wei-Shaw/sub2api/internal/util/transportdiag"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 	"go.uber.org/zap"
@@ -792,7 +794,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 		}
 		apiKeyID := getAPIKeyIDFromContext(c)
 		// 先保存客户端原始值，再做 compact 补充，避免后续统一隔离时读到已处理的值。
-		clientSessionID := strings.TrimSpace(req.Header.Get("session_id"))
+		clientSessionID := firstNonEmptyHeaderValue(req.Header, "session_id", "session-id")
 		clientConversationID := strings.TrimSpace(req.Header.Get("conversation_id"))
 		if isOpenAIResponsesCompactPath(c) {
 			req.Header.Set("accept", "application/json")
@@ -851,7 +853,14 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 		enforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(account))
 		// Preserve the ordinary HTTP builder's anchored fallback for clients that
 		// send conversation history without an explicit session or cache key.
-		if c != nil && c.Request != nil && c.Request.Method == http.MethodPost &&
+		// Accounts with fingerprint convergence explicitly off keep the legacy
+		// header surface (no envelope-derived window/thread markers).
+		fingerprintOff := account.GetCodexFingerprintMode() == codexFingerprintOff
+		// The WS bridge resolves and stages the identity itself; without
+		// convergence it must not invent a session the WS turn never had.
+		bridgeWithoutConvergence := fingerprintOff && isOpenAIHTTPBridgeContext(ctx)
+		if !bridgeWithoutConvergence &&
+			c != nil && c.Request != nil && c.Request.Method == http.MethodPost &&
 			!isOpenAIResponsesCompactPath(c) &&
 			firstNonEmptyHeaderValue(req.Header, "session_id", "session-id", "conversation_id", "thread-id") == "" &&
 			codexTurnMetadataThreadID(req.Header.Get("x-codex-turn-metadata")) == "" &&
@@ -861,9 +870,26 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 			}
 		}
 		// Same self-consistent session envelope as the non-passthrough builder;
-		// conversation_id is a ChatGPT-web-only marker for this wire.
-		applyCodexOutboundEnvelope(req.Header)
-		req.Header.Del("conversation_id")
+		// keep the isolated conversation_id so the inbound client value survives.
+		// Convergence-off keeps the legacy header surface (no window/thread),
+		// but keeps the hyphen alias in sync for clients that read it.
+		if fingerprintOff {
+			if !bridgeWithoutConvergence {
+				sessionID := strings.TrimSpace(req.Header.Get("session_id"))
+				if sessionID == "" {
+					sessionID = uuid.NewString()
+					req.Header.Set("session_id", sessionID)
+				}
+				req.Header.Set("session-id", sessionID)
+			}
+		} else {
+			applyCodexOutboundEnvelope(req.Header)
+		}
+		// The bridge's existing header allowlist omits thread-id; the WS
+		// handshake carries its projected value instead.
+		if isOpenAIHTTPBridgeContext(ctx) || transportdiag.RouteFromContext(ctx).Mode == "http_bridge" {
+			req.Header.Del("thread-id")
+		}
 	}
 
 	if req.Header.Get("content-type") == "" {

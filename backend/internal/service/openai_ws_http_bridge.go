@@ -29,6 +29,17 @@ const (
 
 const openAIWSHTTPBridgeToolStateContextKey = "openai_ws_http_bridge_tool_state"
 
+type openAIHTTPBridgeContextKey struct{}
+
+func withOpenAIHTTPBridge(ctx context.Context) context.Context {
+	return context.WithValue(ctx, openAIHTTPBridgeContextKey{}, true)
+}
+
+func isOpenAIHTTPBridgeContext(ctx context.Context) bool {
+	value, _ := ctx.Value(openAIHTTPBridgeContextKey{}).(bool)
+	return value
+}
+
 type openAIWSHTTPBridgeToolState struct {
 	ClientMapping apicompat.ResponsesClientToolMapping
 	ClientTools   json.RawMessage // declarations before lowering; inherited by an omitted-tools turn
@@ -552,6 +563,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		return nil, errors.New("client websocket writer is nil")
 	}
 	ctx = withOpenAITransportMode(ctx, "http_bridge")
+	ctx = withOpenAIHTTPBridge(ctx)
 	responseModelObserver := &upstreamResponseModelObserver{}
 
 	strictSession := smartProtocolStrict(ctx)
