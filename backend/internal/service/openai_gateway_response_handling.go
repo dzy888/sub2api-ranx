@@ -989,8 +989,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 					data = string(rewritten)
 					line = "data: " + data
 					cacheUsageMoved = moved
-					regionalMeterObserveUsage(ctx, dataBytes, eventType)
 				}
+				// Observe every usage event: after the cache counter reaches zero
+				// the rewrite moves nothing, but later events still carry growth.
+				regionalMeterObserveUsage(ctx, dataBytes, eventType)
 			}
 			// 写入客户端（客户端断开后继续 drain 上游）
 			if !clientDisconnected && !failureDelivered && !suppressCurrentEvent {

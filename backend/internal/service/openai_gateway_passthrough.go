@@ -2973,8 +2973,10 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 					trimmedData = strings.TrimSpace(string(rewritten))
 					line = "data: " + trimmedData
 					cacheUsageMoved = moved
-					regionalMeterObserveUsage(ctx, dataBytes, eventType)
 				}
+				// Observe every usage event: after the cache counter reaches zero
+				// the rewrite moves nothing, but later events still carry growth.
+				regionalMeterObserveUsage(ctx, dataBytes, eventType)
 			}
 			metricPayload, metricType := metricEvent.observeLine("data: " + trimmedData)
 			lineStartsClientOutput = forceFlushFailedEvent || openAIStreamDataStartsClientOutput(trimmedData, eventType)
