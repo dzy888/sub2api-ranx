@@ -678,6 +678,13 @@ gateway:
   # Concurrency slot expiration time (minutes)
   # 并发槽位过期时间（分钟）
   concurrency_slot_ttl_minutes: 30
+  # Gradual concurrency ramp for selected accounts (empty = disabled).
+  # 指定账号的并发放量渐变（空 = 关闭）。
+  # openai_concurrency_ramp_account_ids: [97, 98]
+  # Opt-in per-account Responses dispatch pacing in requests/minute.
+  # 按账号限制 Responses 出站速率的灰度配置（次/分钟）。
+  # openai_http_pacing_rpm:
+  #   97: 260
   # Dedicated expiration for regular API key concurrency slots (seconds).
   # 0 = inherit concurrency_slot_ttl_minutes (default; upgrading alone changes
   # nothing). Explicit values must be at least 30 seconds. Applies only to the

@@ -133,6 +133,9 @@ func TestRunUpstreamToClient_ErrorAndDropPaths(t *testing.T) {
 			func() {},
 			nil,
 			exitCh,
+			nil,
+			0,
+			nil,
 		)
 		sig := <-exitCh
 		require.Equal(t, "read_upstream", sig.stage)
@@ -166,6 +169,9 @@ func TestRunUpstreamToClient_ErrorAndDropPaths(t *testing.T) {
 			func() {},
 			nil,
 			exitCh,
+			nil,
+			0,
+			nil,
 		)
 		sig := <-exitCh
 		require.Equal(t, "write_client", sig.stage)
@@ -202,6 +208,9 @@ func TestRunUpstreamToClient_ErrorAndDropPaths(t *testing.T) {
 			func() {},
 			nil,
 			exitCh,
+			nil,
+			0,
+			nil,
 		)
 		sig := <-exitCh
 		require.Equal(t, "drain_terminal", sig.stage)

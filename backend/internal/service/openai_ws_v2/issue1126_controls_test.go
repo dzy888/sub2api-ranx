@@ -40,7 +40,7 @@ func TestIssue1126BufferedRateLimitsDeliveryBoundary(t *testing.T) {
 						return sentinel
 					}
 					return nil
-				}, nil, nil, nil, &atomic.Bool{}, nil, nil, func() {}, nil, exit, true)
+				}, nil, nil, nil, &atomic.Bool{}, nil, nil, func() {}, nil, exit, []bool{true}, 0, nil)
 			signal := <-exit
 			if rejected {
 				require.ErrorIs(t, signal.err, sentinel)

@@ -869,8 +869,12 @@ func observeUpstreamMessage(
 	startAt time.Time,
 	nowFn func() time.Time,
 	onUsageParseFailure func(eventType string, usageRaw string),
-	cacheMoved int,
+	cacheMovedArgs ...int,
 ) observedUpstreamEvent {
+	cacheMoved := 0
+	if len(cacheMovedArgs) > 0 {
+		cacheMoved = cacheMovedArgs[0]
+	}
 	if state == nil || len(message) == 0 {
 		return observedUpstreamEvent{}
 	}
@@ -1256,8 +1260,12 @@ func parseUsageAndAccumulate(
 	message []byte,
 	eventType string,
 	onParseFailure func(eventType string, usageRaw string),
-	cacheMoved int,
+	cacheMovedArgs ...int,
 ) Usage {
+	cacheMoved := 0
+	if len(cacheMovedArgs) > 0 {
+		cacheMoved = cacheMovedArgs[0]
+	}
 	if state == nil || len(message) == 0 || !shouldParseUsage(eventType) {
 		return Usage{}
 	}
