@@ -319,6 +319,13 @@ func (Group) Fields() []ent.Field {
 
 		// 分组利润控制（migration 192/193）：openai/anthropic/gemini/grok/antigravity
 		// 的 token 分组可启用，composite 分组不能直接启用。
+		// 缓存命中转输入：把每笔真实 cache_read token 的指定百分比改计入普通输入，
+		// 供应侧真实命中率不变，用户账单与所有展示按转换后的数值结算。
+		field.Float("cache_read_to_input_percent").
+			SchemaType(map[string]string{dialect.Postgres: "decimal(10,4)"}).
+			Default(0).
+			Comment("真实 cache_read token 转计入普通输入的百分比（0-100）"),
+
 		field.Bool("profit_control_enabled").
 			Default(false).
 			Comment("是否启用利润控制：调度时仅允许账号计费倍率满足毛利率要求的账号进入候选池"),

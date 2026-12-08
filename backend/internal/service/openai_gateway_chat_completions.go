@@ -902,6 +902,30 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	// accumulated delta events so the client receives the full content.
 	acc.SupplementResponseOutput(finalResponse)
 
+	// 缓存命中转输入：客户端 usage 与结算口径一致。流式读取路径可能已转换，避免重复。
+	if percent := cacheReadToInputPercent(c); percent > 0 && !usage.cacheReadConversionApplied {
+		moved := convertResponsesUsage(finalResponse.Usage, percent)
+		if moved == 0 && usage.CacheReadInputTokens > 0 {
+			moved = cacheReadConversionMoved(usage.CacheReadInputTokens, percent)
+			usage.CacheReadInputTokens -= moved
+		}
+		if moved > 0 {
+			if finalResponse.Usage != nil && finalResponse.Usage.InputTokensDetails != nil {
+				usage.CacheReadInputTokens = finalResponse.Usage.InputTokensDetails.CachedTokens
+			}
+			usage.cacheReadConversionApplied = true
+			usage.cacheReadConversionMoved = moved
+			usage.cacheReadRawSet = true
+			usage.rawInputTokens = usage.InputTokens
+			usage.rawCacheReadInputTokens = usage.CacheReadInputTokens + moved
+			if c.Request != nil {
+				if raw, err := json.Marshal(finalResponse); err == nil {
+					regionalMeterObserveUsage(c.Request.Context(), raw, "json")
+				}
+			}
+		}
+	}
+
 	chatResp := apicompat.ResponsesToChatCompletions(finalResponse, originalModel)
 
 	if s.responseHeaderFilter != nil {
@@ -1101,11 +1125,30 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(event.Type)
 		if isTerminalEvent {
 			terminalEventType = strings.TrimSpace(event.Type)
+			cacheMoved := 0
+			if percent := cacheReadToInputPercent(c); percent > 0 {
+				cacheMoved += convertResponsesUsage(event.Usage, percent)
+				if event.Response != nil {
+					cacheMoved += convertResponsesUsage(event.Response.Usage, percent)
+				}
+			}
 			if event.Usage != nil {
 				usage = copyOpenAIUsageFromResponsesUsage(event.Usage, usage)
 			}
 			if event.Response != nil && event.Response.Usage != nil {
 				usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage, usage)
+			}
+			if cacheMoved > 0 {
+				usage.cacheReadConversionApplied = true
+				usage.cacheReadConversionMoved = cacheMoved
+				usage.cacheReadRawSet = true
+				usage.rawInputTokens = usage.InputTokens
+				usage.rawCacheReadInputTokens = usage.CacheReadInputTokens + cacheMoved
+				if c.Request != nil {
+					if raw, err := json.Marshal(event); err == nil {
+						regionalMeterObserveUsage(c.Request.Context(), raw, event.Type)
+					}
+				}
 			}
 		}
 		if strings.TrimSpace(event.Type) == "response.failed" || strings.TrimSpace(event.Type) == "error" {

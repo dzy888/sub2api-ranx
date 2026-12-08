@@ -687,6 +687,14 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 			return nil, err
 		}
 	}
+	// 缓存命中转输入：客户端 usage 与结算口径一致。
+	if percent := cacheReadToInputPercent(c); percent > 0 {
+		if moved := convertClaudeCacheReadToInputTotal(usage, percent); moved > 0 {
+			if rewritten, _ := rewriteClaudeUsageJSON(body, percent); rewritten != nil {
+				body = rewritten
+			}
+		}
+	}
 
 	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))

@@ -14,11 +14,18 @@ type ProcurementCostSnapshot struct {
 	TokenBasis     string             `json:"token_basis,omitempty"`
 	ImagePrices    map[string]float64 `json:"image_prices,omitempty"`
 	CostMultiplier *float64           `json:"cost_multiplier,omitempty"`
+	// TotalCost 是转换前的真实 token 成本，gateway 账号的采购成本基数用它替代
+	// 用户结算用的（可能已做缓存转输入的）usage_logs.total_cost。
+	TotalCost *float64 `json:"total_cost,omitempty"`
 }
 
-func captureGatewayProcurementCost(log *UsageLog, account *Account) {
+func captureGatewayProcurementCost(log *UsageLog, account *Account, rawTotalCosts ...*float64) {
 	if log == nil || account == nil {
 		return
+	}
+	var rawTotalCost *float64
+	if len(rawTotalCosts) > 0 {
+		rawTotalCost = rawTotalCosts[0]
 	}
 	if !account.IsGateway() {
 		snapshot := &ProcurementCostSnapshot{Version: 2, Basis: "account_usage", AccountType: account.Type, TargetPlatform: log.Platform}
@@ -45,7 +52,7 @@ func captureGatewayProcurementCost(log *UsageLog, account *Account) {
 	}
 	provider := account.GetCredential(GatewayUpstreamKindCredentialKey)
 	snapshot := &ProcurementCostSnapshot{Version: 1, AccountType: AccountTypeGateway,
-		Provider: provider, TargetPlatform: log.Platform, Basis: "total_cost"}
+		Provider: provider, TargetPlatform: log.Platform, Basis: "total_cost", TotalCost: rawTotalCost}
 	switch provider {
 	case "new_api":
 		if factor, ok := NewAPIGatewayCostForRequest(account, log.Platform); ok {

@@ -676,6 +676,8 @@ export interface AdminGroup extends Group {
   model_pricing: import('@/api/admin/channels').ChannelModelPricing[]
   // 分组利润控制（openai/anthropic/gemini/grok/antigravity 分组可启用；margin/buffer 为小数存储）。
   // 仅管理员可见：与 rate_multiplier 相乘即可反推上游成本上限，不得下放到 Group。
+  // 缓存命中转输入百分比（0-100）。
+  cache_read_to_input_percent: number
   profit_control_enabled: boolean
   profit_min_margin: number
   profit_safety_buffer: number
@@ -906,6 +908,7 @@ export interface CreateGroupRequest {
   // 分组利润控制（五个 token 平台；margin/buffer 为小数）
   profit_control_enabled?: boolean
   profit_min_margin?: number
+  cache_read_to_input_percent?: number
   profit_safety_buffer?: number
   claude_code_only?: boolean
   fallback_group_id?: number | null
@@ -979,6 +982,7 @@ export interface UpdateGroupRequest {
   // 分组利润控制（五个 token 平台；margin/buffer 为小数）
   profit_control_enabled?: boolean
   profit_min_margin?: number
+  cache_read_to_input_percent?: number
   profit_safety_buffer?: number
   claude_code_only?: boolean
   fallback_group_id?: number | null

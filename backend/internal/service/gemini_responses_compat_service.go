@@ -150,6 +150,11 @@ func (s *GeminiMessagesCompatService) handleResponsesNonStreamingResponseFromGem
 	if err != nil {
 		return nil, s.writeGeminiResponsesError(c, http.StatusBadGateway, "upstream_error", "Failed to convert upstream response")
 	}
+	if percent := cacheReadToInputPercent(c); percent > 0 {
+		if moved := convertClaudeCacheReadToInputTotal(usage, percent); moved > 0 && response.Usage != nil && response.Usage.InputTokensDetails != nil {
+			response.Usage.InputTokensDetails.CachedTokens = max(response.Usage.InputTokensDetails.CachedTokens-moved, 0)
+		}
+	}
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	if err := writeGeminiResponsesJSON(c, response, options); err != nil {
 		return nil, err

@@ -826,8 +826,17 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	if input.ForceCacheBilling && result.Usage.InputTokens > 0 {
 		logger.LegacyPrintf("service.gateway", "force_cache_billing: %d input_tokens → cache_read_input_tokens (account=%d)",
 			result.Usage.InputTokens, account.ID)
+		moved := result.Usage.cacheReadConversionMoved
+		converted := result.Usage.cacheReadConversionApplied
 		result.Usage.CacheReadInputTokens += result.Usage.InputTokens
 		result.Usage.InputTokens = 0
+		// 命中转输入已完成时，强制缓存会把已转出的输入重新并入 cache_read；
+		// 把转换量搬回 input，保持“按比例转输入”的结算口径。
+		if converted && moved > 0 {
+			moved = min(moved, result.Usage.CacheReadInputTokens)
+			result.Usage.CacheReadInputTokens -= moved
+			result.Usage.InputTokens = moved
+		}
 	}
 
 	// Cache TTL Override: 确保计费时 token 分类与账号设置一致。
@@ -843,6 +852,12 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 			requestedTTL = cacheTTLTarget5m
 		}
 		cacheTTLOverridden = reclassifyCacheCreationByRequestedTTL(&result.Usage, requestedTTL)
+	}
+
+	// 缓存命中转输入：按分组比例把 cache_read 改计为普通输入，结算与展示使用转换后的数值。
+	// 响应渲染路径若已转换过（usage 带标记），这里跳过，避免重复转换。
+	if percent := CacheReadToInputPercent(apiKey.Group); percent > 0 && !result.Usage.cacheReadConversionLanded() {
+		convertClaudeCacheReadToInputTotal(&result.Usage, percent)
 	}
 
 	// 获取费率倍数（优先级：用户专属 > 分组默认 > 系统默认）
@@ -971,14 +986,25 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 			account.ID, *apiKey.GroupID, result.UpstreamModel, result.Model,
 			// Anthropic's input_tokens excludes cache_read and cache_creation (billed separately);
 			// OpenAI gateway uses actualInputTokens which also excludes cache_read for the same reason.
-			result.Usage.billingUsageTokens(),
+			// 账号成本统计保持上游真实命中口径（转换前的 token）。
+			result.Usage.rawBillingUsageTokens(),
 			cost.TotalCost-cacheStorageCost, pricingAt,
 			accountStatsLongContextPricingEnabled(nil), result.upstreamPriceFactor(),
 		)
 		addCacheStorageToAccountStatsCost(usageLog, cacheStorageCost)
 	}
 
-	captureGatewayProcurementCost(usageLog, account)
+	// gateway 账号的采购成本按转换前的真实 token 重算，避免利润报表被缓存转输入放大成本。
+	var procurementTotal *float64
+	if account.IsGateway() && result.Usage.cacheReadConversionApplied {
+		rawResult := *result
+		rawResult.Usage = result.Usage.rawUsageSnapshot()
+		if rawCost := s.calculateRecordUsageCost(ctx, &rawResult, apiKey, billingModel, multiplier, imageMultiplier, pricingAt); rawCost != nil {
+			total := rawCost.TotalCost
+			procurementTotal = &total
+		}
+	}
+	captureGatewayProcurementCost(usageLog, account, procurementTotal)
 	simpleModeKeyRateLimitOnly := simpleModeKeyRateLimitBillingEnabled(s.cfg, apiKey)
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !simpleModeKeyRateLimitOnly {
 		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.gateway")
@@ -1124,7 +1150,14 @@ func (s *GatewayService) QuoteUsageCost(ctx context.Context, input *RecordUsageI
 	}
 	multiplier, imageMultiplier, pricingAt := s.recordUsageMultipliers(ctx, input.APIKey, user, input.PricingAt, input.Account)
 	billingModel := s.recordUsageBillingModel(ctx, input.APIKey, input.Result, input.ChannelUsageFields)
-	cost := s.calculateRecordUsageCost(ctx, input.Result, input.APIKey, billingModel, multiplier, imageMultiplier, pricingAt)
+	// 报价与最终结算同口径：未转换时先按分组比例转换。
+	result := input.Result
+	if percent := CacheReadToInputPercent(input.APIKey.Group); percent > 0 && !result.Usage.cacheReadConversionLanded() {
+		quoted := *result
+		convertClaudeCacheReadToInputTotal(&quoted.Usage, percent)
+		result = &quoted
+	}
+	cost := s.calculateRecordUsageCost(ctx, result, input.APIKey, billingModel, multiplier, imageMultiplier, pricingAt)
 	if cost == nil {
 		return 0
 	}

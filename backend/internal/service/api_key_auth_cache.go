@@ -148,6 +148,9 @@ type APIKeyAuthGroupSnapshot struct {
 	PeakEnd            string  `json:"peak_end"`
 	PeakRateMultiplier float64 `json:"peak_rate_multiplier"`
 
+	// 缓存命中转输入百分比（0-100），扣费与响应渲染直接读认证快照。
+	CacheReadToInputPercent float64 `json:"cache_read_to_input_percent"`
+
 	// 分组利润控制：调度准入门在直连热路径上读的就是这份快照——门解析
 	// （resolveOpenAIProfitControlGate / resolveProfitControlGroup）优先取
 	// 认证中间件放入 ctx 的 Group，而它正是本快照物化出来的对象，生产绝大

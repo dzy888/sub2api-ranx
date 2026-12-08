@@ -277,6 +277,13 @@ func (s *OpenAIGatewayService) handleNativeAnthropicBufferedResponse(
 			return nil, err
 		}
 	}
+	if percent := cacheReadToInputPercent(c); percent > 0 {
+		if moved := convertClaudeCacheReadToInputTotal(usage, percent); moved > 0 {
+			if rewritten, _ := rewriteClaudeUsageJSON(body, percent); rewritten != nil {
+				body = rewritten
+			}
+		}
+	}
 
 	writeAnthropicPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
@@ -357,6 +364,7 @@ func (s *OpenAIGatewayService) relayAnthropicStream(ctx context.Context, resp *h
 	w := c.Writer
 
 	usage := &ClaudeUsage{}
+	cacheReadPercent := cacheReadToInputPercent(c)
 	var firstTokenMs *int
 	clientDisconnected := false
 	var pendingLines []string
@@ -526,6 +534,38 @@ func (s *OpenAIGatewayService) relayAnthropicStream(ctx context.Context, resp *h
 				observer.ObserveAnthropic([]byte(payload))
 				status.observe(&event, payload)
 				parseSSEUsagePassthrough(payload, usage)
+				// 缓存命中转输入：改写事件 usage，客户端可见值与结算口径一致。
+				if cacheReadPercent > 0 && (event.Type == "message_start" || event.Type == "message_delta") {
+					var usageEvent map[string]any
+					if json.Unmarshal([]byte(payload), &usageEvent) == nil {
+						if usageObj := claudeUsageObjectFromEvent(usageEvent); usageObj != nil {
+							if !usage.cacheReadConversionApplied {
+								rawCache, _ := claudeUsageMapCache(usageObj)
+								usage.rawInputTokens = usageIntFromAny(usageObj["input_tokens"])
+								usage.rawCacheReadInputTokens = rawCache
+								usage.cacheReadRawSet = true
+							}
+							moved := rewriteClaudeUsageMap(usageObj, cacheReadPercent)
+							if moved > 0 {
+								usage.cacheReadConversionApplied = true
+								usage.cacheReadConversionMoved = moved
+							} else if addMovedToClaudeInputMap(usageObj, usage.cacheReadConversionMoved) {
+								moved = usage.cacheReadConversionMoved
+							}
+							if moved > 0 {
+								if rewritten, err := json.Marshal(usageEvent); err == nil {
+									payload = string(rewritten)
+									parseSSEUsagePassthrough(payload, usage)
+									raw = ""
+									if name != "" {
+										raw = "event: " + name + "\n"
+									}
+									raw += "data: " + payload + "\n\n"
+								}
+							}
+						}
+					}
+				}
 				if model := compositeClientModel(ctx, ""); model != "" && event.Type == "message_start" && gjson.Get(payload, "message.model").Exists() {
 					if rewritten, err := sjson.Set(payload, "message.model", model); err == nil {
 						var compact bytes.Buffer

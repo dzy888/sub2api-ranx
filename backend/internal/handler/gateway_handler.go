@@ -1118,6 +1118,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						ctx := context.WithValue(c.Request.Context(), ctxkey.ForcePlatform, "")
 						c.Request = c.Request.WithContext(ctx)
 						currentAPIKey = fallbackAPIKey
+						// 响应渲染与 usage 结算都从 ctx 读当前分组配置，兜底后同步替换。
+						c.Set("api_key", fallbackAPIKey)
 						currentSubscription = nil
 						fallbackUsed = true
 						retryWithFallback = true

@@ -334,6 +334,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
 
 	var usage OpenAIUsage
+	cacheReadPercent := cacheReadToInputPercent(c)
 	var firstTokenMs *int
 	clientDisconnected := false
 	clientOutputStarted := false
@@ -456,6 +457,22 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 		refusalDetector.ObserveSSELine(line)
 		if payload, ok := extractOpenAISSEDataLine(line); ok {
+			// 缓存命中转输入：改写 usage-only chunk，客户端可见值与结算口径一致。
+			if cacheReadPercent > 0 && strings.TrimSpace(payload) != "[DONE]" && strings.Contains(payload, `"usage"`) {
+				if rewritten, moved := rewriteOpenAIUsageJSON([]byte(payload), cacheReadPercent); moved > 0 {
+					payload = string(rewritten)
+					line = "data: " + payload
+					regionalUsagePayload = rewritten
+					if u := extractCCStreamUsage(payload); u != nil {
+						usage = *u
+						usage.cacheReadConversionApplied = true
+						usage.cacheReadConversionMoved = moved
+						usage.cacheReadRawSet = true
+						usage.rawInputTokens = usage.InputTokens
+						usage.rawCacheReadInputTokens = usage.CacheReadInputTokens + moved
+					}
+				}
+			}
 			trimmedPayload := strings.TrimSpace(payload)
 			terminal.ObserveDataLine(trimmedPayload)
 			if trimmedPayload == "[DONE]" && c.Request != nil {
@@ -658,6 +675,16 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	var usage OpenAIUsage
 	if parsedUsage, ok := extractOpenAIUsageFromJSONBytes(respBody); ok {
 		usage = parsedUsage
+	}
+	if percent := cacheReadToInputPercent(c); percent > 0 {
+		if moved := convertOpenAICacheReadToInput(&usage, percent); moved > 0 {
+			if rewritten, _ := rewriteOpenAIUsageJSON(respBody, percent); rewritten != nil {
+				respBody = rewritten
+				if c.Request != nil {
+					regionalMeterObserveUsage(c.Request.Context(), respBody, "json")
+				}
+			}
+		}
 	}
 	responseModel := gjson.GetBytes(respBody, "model").String()
 	if requiresBillableGrokChatUsage(account, billingModel, upstreamModel, responseModel) && !hasBillableGrokChatUsage(usage) {

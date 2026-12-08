@@ -578,6 +578,9 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	}
 
 	// Update usage from accumulated delta
+	if percent := cacheReadToInputPercent(c); percent > 0 {
+		convertClaudeCacheReadToInputTotal(&usage, percent)
+	}
 	normalizeAnthropicEventUsageForResponses(&apicompat.AnthropicStreamEvent{Message: finalResp}, usage)
 
 	// Convert to Responses format
@@ -691,12 +694,23 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			firstTokenMs = &ms
 		}
 
+		cacheReadPercent := cacheReadToInputPercent(c)
 		// Extract usage from message_delta
 		if event.Type == "message_delta" && event.Usage != nil {
+			if cacheReadPercent > 0 {
+				tmp := claudeUsageFromAnthropicUsage(*event.Usage)
+				convertClaudeCacheReadToInputEvent(&tmp, &usage, cacheReadPercent)
+				applyClaudeUsageToAnthropicUsage(tmp, event.Usage)
+			}
 			mergeAnthropicUsage(&usage, *event.Usage)
 		}
 		// Also capture usage from message_start
 		if event.Type == "message_start" && event.Message != nil {
+			if cacheReadPercent > 0 {
+				tmp := claudeUsageFromAnthropicUsage(event.Message.Usage)
+				convertClaudeCacheReadToInputEvent(&tmp, &usage, cacheReadPercent)
+				applyClaudeUsageToAnthropicUsage(tmp, &event.Message.Usage)
+			}
 			mergeAnthropicUsage(&usage, event.Message.Usage)
 		}
 		if stream.clientDisconnected {

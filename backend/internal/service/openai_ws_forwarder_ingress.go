@@ -2245,6 +2245,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 
 		responseID := ""
 		usage := OpenAIUsage{}
+		cacheReadPercent := cacheReadToInputPercent(c)
 		usageObserved := false
 		imageCounter := newOpenAIImageOutputCounter()
 		var firstTokenMs *int
@@ -2361,6 +2362,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if normalized, changed := normalizeCompletedImageGenerationStatus(upstreamMessage); changed {
 				upstreamMessage = normalized
 			}
+			cacheUsageMoved := 0
+			if cacheReadPercent > 0 && bytes.Contains(upstreamMessage, []byte(`"usage"`)) {
+				if rewritten, moved := rewriteOpenAIUsageJSON(upstreamMessage, cacheReadPercent); moved > 0 {
+					upstreamMessage = rewritten
+					cacheUsageMoved = moved
+				}
+			}
 
 			eventType, eventResponseID, responseField := parseOpenAIWSEventEnvelope(upstreamMessage)
 			// Codex ignores completed events without a response and keeps reading.
@@ -2409,6 +2417,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if openAIWSMessageShouldParseUsage(eventType, upstreamMessage) {
 				regionalMeterObserveUsage(ctx, upstreamMessage, eventType)
 				parseOpenAIWSResponseUsageFromCompletedEvent(upstreamMessage, &usage)
+				if cacheUsageMoved > 0 {
+					usage.cacheReadConversionApplied = true
+					usage.cacheReadConversionMoved = cacheUsageMoved
+					usage.cacheReadRawSet = true
+					usage.rawInputTokens = usage.InputTokens
+					usage.rawCacheReadInputTokens = usage.CacheReadInputTokens + cacheUsageMoved
+				}
 				if smartStrict {
 					if _, observed := extractOpenAIUsageFromJSONBytes(upstreamMessage); observed {
 						usageObserved = true
@@ -2440,7 +2455,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				lease.MarkBroken()
 				failure := s.newOpenAIWSRateLimitFailoverError(account, lease.HandshakeHeaders(), upstreamMessage, message)
 				failure.openaiWSExplicitAccountRejection = true
-				return openAIWSQuotaRejectionUsageResult(upstreamMessage, originalModel, mappedModel, lease.HandshakeHeaders(), turnStart), failure
+				return openAIWSQuotaRejectionUsageResult(upstreamMessage, originalModel, mappedModel, lease.HandshakeHeaders(), turnStart, cacheUsageMoved), failure
 			}
 			modelUnavailable := false
 			if eventType == "response.failed" && openAIWSModelFailureStatus(account, upstreamMessage) != 0 {

@@ -45,6 +45,7 @@ func (s *GatewayService) handleBedrockStreamingResponse(
 	}
 
 	usage := &ClaudeUsage{}
+	cacheReadPercent := cacheReadToInputPercent(c)
 	var firstTokenMs *int
 	clientDisconnected := false
 
@@ -138,8 +139,24 @@ func (s *GatewayService) handleBedrockStreamingResponse(
 			// 同时移除该字段避免透传给客户端
 			sseData = transformBedrockInvocationMetrics(sseData)
 
+			// 缓存命中转输入：改写事件 usage，客户端可见值与结算口径一致。
+			frameMoved := 0
+			if cacheReadPercent > 0 {
+				if rewritten, moved := rewriteClaudeUsageJSON(sseData, cacheReadPercent); moved > 0 {
+					sseData = rewritten
+					frameMoved = moved
+				}
+			}
+
 			// 解析 SSE 事件数据提取 usage
 			parseSSEUsagePassthrough(string(sseData), usage)
+			if frameMoved > 0 {
+				usage.cacheReadConversionApplied = true
+				usage.cacheReadConversionMoved = frameMoved
+				usage.cacheReadRawSet = true
+				usage.rawInputTokens = usage.InputTokens - frameMoved
+				usage.rawCacheReadInputTokens = usage.CacheReadInputTokens + frameMoved
+			}
 
 			// 确定 SSE event type
 			eventType := gjson.GetBytes(sseData, "type").String()

@@ -2377,6 +2377,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 	}
 
 	usage := &OpenAIUsage{}
+	cacheReadPercent := cacheReadToInputPercent(c)
 	imageCounter := newOpenAIImageOutputCounter()
 	var firstTokenMs *int
 	responseID := ""
@@ -2788,6 +2789,16 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 				trimmedData = strings.TrimSpace(string(sanitizedData))
 				line = "data: " + string(sanitizedData)
 			}
+			cacheUsageMoved := 0
+			if cacheReadPercent > 0 && bytes.Contains(dataBytes, []byte(`"usage"`)) {
+				if rewritten, moved := rewriteOpenAIUsageJSON(dataBytes, cacheReadPercent); moved > 0 {
+					dataBytes = rewritten
+					trimmedData = strings.TrimSpace(string(rewritten))
+					line = "data: " + trimmedData
+					cacheUsageMoved = moved
+					regionalMeterObserveUsage(ctx, dataBytes, eventType)
+				}
+			}
 			metricPayload, metricType := metricEvent.observeLine("data: " + trimmedData)
 			lineStartsClientOutput = forceFlushFailedEvent || openAIStreamDataStartsClientOutput(trimmedData, eventType)
 			if earlyPluginEvents && !forceFlushFailedEvent {
@@ -2830,6 +2841,13 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 				firstTokenMs = &ms
 			}
 			s.parseSSEUsageBytesWithType(dataBytes, eventType, usage)
+			if cacheUsageMoved > 0 {
+				usage.cacheReadConversionApplied = true
+				usage.cacheReadConversionMoved = cacheUsageMoved
+				usage.cacheReadRawSet = true
+				usage.rawInputTokens = usage.InputTokens
+				usage.rawCacheReadInputTokens = usage.CacheReadInputTokens + cacheUsageMoved
+			}
 		}
 		if line == "" {
 			earlyMetadataPending = pluginMetadataEvent.boundary() && earlyPluginEvents
@@ -3079,6 +3097,15 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 		usage = s.parseSSEUsageFromBody(string(body))
 	}
 	logOpenAISuccessMissingUsage(ctx, c, account, resp, usage, "json", false)
+	// 缓存命中转输入：客户端 usage 与结算口径一致。
+	if percent := cacheReadToInputPercent(c); percent > 0 {
+		if moved := convertOpenAICacheReadToInput(usage, percent); moved > 0 {
+			if rewritten, _ := rewriteOpenAIUsageJSON(body, percent); rewritten != nil {
+				body = rewritten
+				regionalMeterObserveUsage(ctx, body, "json")
+			}
+		}
+	}
 
 	writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 
@@ -3178,6 +3205,15 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 		body = []byte(bodyText)
 	}
 
+	// 缓存命中转输入：聚合后的客户端 usage 与结算口径一致。
+	if percent := cacheReadToInputPercent(c); percent > 0 {
+		if moved := convertOpenAICacheReadToInput(usage, percent); moved > 0 {
+			if rewritten, _ := rewriteOpenAIUsageJSON(body, percent); rewritten != nil {
+				body = rewritten
+				regionalMeterObserveUsage(c.Request.Context(), body, "json")
+			}
+		}
+	}
 	writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	logOpenAISuccessMissingUsage(c.Request.Context(), c, account, resp, usage, terminalType, false)
 

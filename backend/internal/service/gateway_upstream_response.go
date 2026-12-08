@@ -912,6 +912,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	w := c.Writer
 
 	usage := &ClaudeUsage{}
+	cacheReadPercent := cacheReadToInputPercent(c)
 	var firstTokenMs *int
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Split(anthropicSSELineSplit())
@@ -1200,6 +1201,25 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			if msg, ok := event["message"].(map[string]any); ok {
 				if _, ok := msg["model"].(string); ok {
 					msg["model"] = clientModel
+					eventChanged = true
+				}
+			}
+		}
+
+		// 缓存命中转输入：改写事件 usage（客户端看到的与结算一致）。
+		if cacheReadPercent > 0 {
+			if usageObj := claudeUsageObjectFromEvent(event); usageObj != nil {
+				if !usage.cacheReadConversionApplied {
+					rawCache, _ := claudeUsageMapCache(usageObj)
+					usage.rawInputTokens = usageIntFromAny(usageObj["input_tokens"])
+					usage.rawCacheReadInputTokens = rawCache
+					usage.cacheReadRawSet = true
+				}
+				if moved := rewriteClaudeUsageMap(usageObj, cacheReadPercent); moved > 0 {
+					usage.cacheReadConversionApplied = true
+					usage.cacheReadConversionMoved = moved
+					eventChanged = true
+				} else if addMovedToClaudeInputMap(usageObj, usage.cacheReadConversionMoved) {
 					eventChanged = true
 				}
 			}
@@ -1818,6 +1838,15 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 			}
 			if newBody, err := sjson.SetBytes(body, "usage.cache_creation.ephemeral_1h_input_tokens", response.Usage.CacheCreation1hTokens); err == nil {
 				body = newBody
+			}
+		}
+	}
+
+	// 缓存命中转输入：按分组比例把 cache_read 改计为普通输入，客户端 usage 与结算口径一致。
+	if percent := cacheReadToInputPercent(c); percent > 0 {
+		if moved := convertClaudeCacheReadToInputTotal(&response.Usage, percent); moved > 0 {
+			if rewritten, _ := rewriteClaudeUsageJSON(body, percent); rewritten != nil {
+				body = rewritten
 			}
 		}
 	}
