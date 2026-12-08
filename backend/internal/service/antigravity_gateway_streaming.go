@@ -218,6 +218,7 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 	lastDataAt := time.Now()
 
 	cw := newAntigravityClientWriter(c.Writer, flusher, "antigravity gemini")
+	cacheReadPercent := cacheReadToInputPercent(c)
 
 	// 仅发送一次错误事件，避免多次写入导致协议混乱
 	errorEventSent := false
@@ -269,9 +270,25 @@ func (s *AntigravityGatewayService) handleGeminiStreamingResponse(c *gin.Context
 					payload = string(inner)
 				}
 
+				// 缓存命中转输入：改写 usageMetadata 缓存计数。
+				frameMoved := 0
+				if cacheReadPercent > 0 {
+					if rewritten, moved := rewriteGeminiUsageJSON(inner, cacheReadPercent); moved > 0 {
+						inner = rewritten
+						payload = string(rewritten)
+						frameMoved = moved
+					}
+				}
 				// 解析 usage
 				if u := extractGeminiUsage(inner); u != nil {
 					usage = u
+					if frameMoved > 0 {
+						usage.cacheReadConversionApplied = true
+						usage.cacheReadConversionMoved = frameMoved
+						usage.cacheReadRawSet = true
+						usage.rawInputTokens = usage.InputTokens - frameMoved
+						usage.rawCacheReadInputTokens = usage.CacheReadInputTokens + frameMoved
+					}
 				}
 				if bytes.Contains(inner, malformedFunctionCallBytes) {
 					var parsed map[string]any
@@ -518,6 +535,13 @@ returnResponse:
 	respBody, err := json.Marshal(finalResponse)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal response: %w", err)
+	}
+	if percent := cacheReadToInputPercent(c); percent > 0 {
+		if moved := convertClaudeCacheReadToInputTotal(usage, percent); moved > 0 {
+			if rewritten, _ := rewriteGeminiUsageJSON(respBody, percent); rewritten != nil {
+				respBody = rewritten
+			}
+		}
 	}
 	c.Data(http.StatusOK, "application/json", respBody)
 
@@ -937,6 +961,13 @@ returnResponse:
 		CacheReadInputTokens:     agUsage.CacheReadInputTokens,
 		ImageOutputTokens:        agUsage.ImageOutputTokens,
 	}
+	if percent := cacheReadToInputPercent(c); percent > 0 {
+		if moved := convertClaudeCacheReadToInputTotal(usage, percent); moved > 0 {
+			if rewritten, _ := rewriteClaudeUsageJSON(claudeResp, percent); rewritten != nil {
+				claudeResp = rewritten
+			}
+		}
+	}
 
 	return claudeResp, &antigravityStreamResult{usage: usage, firstTokenMs: firstTokenMs}, nil
 }
@@ -996,6 +1027,11 @@ func streamGeminiSSEAsClaude(c *gin.Context, resp *http.Response, startTime time
 	processor := antigravity.NewStreamingProcessor(originalModel)
 	processor.SetThinkingSignaturePrefix(opts.ThinkingSignaturePrefix)
 	processor.SetDropTextSignatures(opts.DropTextSignatures)
+	if percent := cacheReadToInputPercent(c); percent > 0 {
+		processor.SetUsageMapHook(func(usageMap map[string]any) {
+			rewriteClaudeUsageMap(usageMap, percent)
+		})
+	}
 	var firstTokenMs *int
 	// 使用 Scanner 并限制单行大小，避免 ReadString 无上限导致 OOM
 	scanner := bufio.NewScanner(resp.Body)
@@ -1011,12 +1047,16 @@ func streamGeminiSSEAsClaude(c *gin.Context, resp *http.Response, startTime time
 		if agUsage == nil {
 			return &ClaudeUsage{}
 		}
-		return &ClaudeUsage{
+		converted := &ClaudeUsage{
 			InputTokens:              agUsage.InputTokens,
 			OutputTokens:             agUsage.OutputTokens,
 			CacheCreationInputTokens: agUsage.CacheCreationInputTokens,
 			CacheReadInputTokens:     agUsage.CacheReadInputTokens,
 		}
+		if percent := cacheReadToInputPercent(c); percent > 0 {
+			convertClaudeCacheReadToInputTotal(converted, percent)
+		}
+		return converted
 	}
 
 	type scanEvent struct {

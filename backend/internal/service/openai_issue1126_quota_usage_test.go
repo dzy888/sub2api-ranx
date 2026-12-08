@@ -29,7 +29,7 @@ func TestIssue1126QuotaUsageEvidence(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := []byte(`{"type":"response.failed","response":{"error":{"code":"usage_limit_reached"},"usage":` + tc.usage + `}}`)
-			result := openAIWSQuotaRejectionUsageResult(raw, "gpt-5.1", "gpt-5.1", nil, time.Time{})
+			result := openAIWSQuotaRejectionUsageResult(raw, "gpt-5.1", "gpt-5.1", nil, time.Time{}, 0)
 			if !tc.want {
 				require.Nil(t, result)
 				return
@@ -43,7 +43,7 @@ func TestIssue1126QuotaUsageEvidence(t *testing.T) {
 			}
 		})
 	}
-	require.Nil(t, openAIWSQuotaRejectionUsageResult([]byte(`{"usage":{},"response":{"usage":{"input_tokens":3,"output_tokens":1}}}`), "gpt-5.1", "gpt-5.1", nil, time.Time{}), "the selected usage object must be the one validated")
+	require.Nil(t, openAIWSQuotaRejectionUsageResult([]byte(`{"usage":{},"response":{"usage":{"input_tokens":3,"output_tokens":1}}}`), "gpt-5.1", "gpt-5.1", nil, time.Time{}, 0), "the selected usage object must be the one validated")
 }
 
 func TestIssue1126QuotaResetErrorEnvelope(t *testing.T) {

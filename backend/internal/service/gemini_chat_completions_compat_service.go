@@ -548,6 +548,11 @@ func (s *GeminiMessagesCompatService) handleOpenAINonStreamingResponseFromGemini
 	if err != nil {
 		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
 	}
+	if percent := cacheReadToInputPercent(c); percent > 0 {
+		if moved := convertClaudeCacheReadToInputTotal(usage, percent); moved > 0 && chatResp.Usage != nil && chatResp.Usage.PromptTokensDetails != nil {
+			chatResp.Usage.PromptTokensDetails.CachedTokens = max(chatResp.Usage.PromptTokensDetails.CachedTokens-moved, 0)
+		}
+	}
 
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	if opts.protocol == geminiOpenAIProtocolResponses {
@@ -996,6 +1001,9 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 	stopReason := mapGeminiFinishReasonToClaudeStopReason(finishReason)
 	if sawToolUse {
 		stopReason = "tool_use"
+	}
+	if percent := cacheReadToInputPercent(c); percent > 0 {
+		convertClaudeCacheReadToInputTotal(&usage, percent)
 	}
 	anthState.InputTokens = usage.InputTokens
 	anthState.CacheReadInputTokens = usage.CacheReadInputTokens

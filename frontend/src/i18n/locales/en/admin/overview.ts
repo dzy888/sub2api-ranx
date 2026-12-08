@@ -1219,6 +1219,10 @@ export default {
         peakMultiplier: 'Peak multiplier',
         multiplierHint: 'Applies to token billing multiplier; image tokens in token billing are also affected. 0 means peak token requests are billed at 0x.'
       },
+      cacheReadToInput: {
+        label: 'Cache hits billed as input (%)',
+        hint: 'Real cache-hit volume stays unchanged; this percentage of cache-read tokens is billed and displayed as ordinary input. Everyone sees the converted usage. 0 disables it.'
+      },
       profitControl: {
         enable: 'Enable profit control',
         enabledHint: 'Scheduling only admits accounts whose account multiplier ≤ the request\'s effective downstream multiplier × (1 − min margin − safety buffer). Account multipliers may be maintained manually or synchronized from probes; existing ordering, stickiness and breakers keep working among qualified accounts. Image/video scheduling is not covered yet.',

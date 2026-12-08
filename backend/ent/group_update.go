@@ -1280,6 +1280,27 @@ func (_u *GroupUpdate) AppendReasoningEffortMappings(v []domain.ReasoningEffortM
 	return _u
 }
 
+// SetCacheReadToInputPercent sets the "cache_read_to_input_percent" field.
+func (_u *GroupUpdate) SetCacheReadToInputPercent(v float64) *GroupUpdate {
+	_u.mutation.ResetCacheReadToInputPercent()
+	_u.mutation.SetCacheReadToInputPercent(v)
+	return _u
+}
+
+// SetNillableCacheReadToInputPercent sets the "cache_read_to_input_percent" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableCacheReadToInputPercent(v *float64) *GroupUpdate {
+	if v != nil {
+		_u.SetCacheReadToInputPercent(*v)
+	}
+	return _u
+}
+
+// AddCacheReadToInputPercent adds value to the "cache_read_to_input_percent" field.
+func (_u *GroupUpdate) AddCacheReadToInputPercent(v float64) *GroupUpdate {
+	_u.mutation.AddCacheReadToInputPercent(v)
+	return _u
+}
+
 // SetProfitControlEnabled sets the "profit_control_enabled" field.
 func (_u *GroupUpdate) SetProfitControlEnabled(v bool) *GroupUpdate {
 	_u.mutation.SetProfitControlEnabled(v)
@@ -2046,6 +2067,12 @@ func (_u *GroupUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 		_spec.AddModifier(func(u *sql.UpdateBuilder) {
 			sqljson.Append(u, group.FieldReasoningEffortMappings, value)
 		})
+	}
+	if value, ok := _u.mutation.CacheReadToInputPercent(); ok {
+		_spec.SetField(group.FieldCacheReadToInputPercent, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedCacheReadToInputPercent(); ok {
+		_spec.AddField(group.FieldCacheReadToInputPercent, field.TypeFloat64, value)
 	}
 	if value, ok := _u.mutation.ProfitControlEnabled(); ok {
 		_spec.SetField(group.FieldProfitControlEnabled, field.TypeBool, value)
@@ -3619,6 +3646,27 @@ func (_u *GroupUpdateOne) AppendReasoningEffortMappings(v []domain.ReasoningEffo
 	return _u
 }
 
+// SetCacheReadToInputPercent sets the "cache_read_to_input_percent" field.
+func (_u *GroupUpdateOne) SetCacheReadToInputPercent(v float64) *GroupUpdateOne {
+	_u.mutation.ResetCacheReadToInputPercent()
+	_u.mutation.SetCacheReadToInputPercent(v)
+	return _u
+}
+
+// SetNillableCacheReadToInputPercent sets the "cache_read_to_input_percent" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableCacheReadToInputPercent(v *float64) *GroupUpdateOne {
+	if v != nil {
+		_u.SetCacheReadToInputPercent(*v)
+	}
+	return _u
+}
+
+// AddCacheReadToInputPercent adds value to the "cache_read_to_input_percent" field.
+func (_u *GroupUpdateOne) AddCacheReadToInputPercent(v float64) *GroupUpdateOne {
+	_u.mutation.AddCacheReadToInputPercent(v)
+	return _u
+}
+
 // SetProfitControlEnabled sets the "profit_control_enabled" field.
 func (_u *GroupUpdateOne) SetProfitControlEnabled(v bool) *GroupUpdateOne {
 	_u.mutation.SetProfitControlEnabled(v)
@@ -4415,6 +4463,12 @@ func (_u *GroupUpdateOne) sqlSave(ctx context.Context) (_node *Group, err error)
 		_spec.AddModifier(func(u *sql.UpdateBuilder) {
 			sqljson.Append(u, group.FieldReasoningEffortMappings, value)
 		})
+	}
+	if value, ok := _u.mutation.CacheReadToInputPercent(); ok {
+		_spec.SetField(group.FieldCacheReadToInputPercent, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedCacheReadToInputPercent(); ok {
+		_spec.AddField(group.FieldCacheReadToInputPercent, field.TypeFloat64, value)
 	}
 	if value, ok := _u.mutation.ProfitControlEnabled(); ok {
 		_spec.SetField(group.FieldProfitControlEnabled, field.TypeBool, value)

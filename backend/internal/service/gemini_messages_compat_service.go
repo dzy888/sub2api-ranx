@@ -2309,6 +2309,13 @@ func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context,
 	}
 
 	claudeResp, usage := convertGeminiToClaudeMessage(geminiResp, originalModel, unwrappedBody, false)
+	if percent := cacheReadToInputPercent(c); percent > 0 {
+		if moved := convertClaudeCacheReadToInputTotal(usage, percent); moved > 0 {
+			if usageMap, ok := claudeResp["usage"].(map[string]any); ok {
+				usageMap["input_tokens"] = usage.InputTokens
+			}
+		}
+	}
 	c.JSON(http.StatusOK, claudeResp)
 
 	return usage, nil
@@ -2697,6 +2704,9 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 		stopReason = "tool_use"
 	}
 
+	if percent := cacheReadToInputPercent(c); percent > 0 {
+		convertClaudeCacheReadToInputTotal(&usage, percent)
+	}
 	usageObj := map[string]any{
 		"output_tokens": usage.OutputTokens,
 	}
@@ -3089,9 +3099,19 @@ func (s *GeminiMessagesCompatService) handleNativeNonStreamingResponse(c *gin.Co
 	if contentType == "" {
 		contentType = "application/json"
 	}
+	u := extractGeminiUsage(respBody)
+	if u != nil {
+		if percent := cacheReadToInputPercent(c); percent > 0 {
+			if moved := convertClaudeCacheReadToInputTotal(u, percent); moved > 0 {
+				if rewritten, _ := rewriteGeminiUsageJSON(respBody, percent); rewritten != nil {
+					respBody = rewritten
+				}
+			}
+		}
+	}
 	c.Data(resp.StatusCode, contentType, respBody)
 
-	if u := extractGeminiUsage(respBody); u != nil {
+	if u != nil {
 		return u, nil
 	}
 	return &ClaudeUsage{}, nil
@@ -3167,12 +3187,27 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 						rawBytes = []byte(payload)
 					}
 
+					frameMoved := 0
+					if percent := cacheReadToInputPercent(c); percent > 0 {
+						if rewritten, moved := rewriteGeminiUsageJSON(rawBytes, percent); moved > 0 {
+							rawBytes = rewritten
+							rawToWrite = string(rewritten)
+							frameMoved = moved
+						}
+					}
 					sawDataEvent = true
 					if sig, ok := detectGeminiResponseSignal(rawBytes); ok && sig.Kind > best.Kind {
 						best = sig
 					}
 					if u := extractGeminiUsage(rawBytes); u != nil {
 						usage = u
+						if frameMoved > 0 {
+							usage.cacheReadConversionApplied = true
+							usage.cacheReadConversionMoved = frameMoved
+							usage.cacheReadRawSet = true
+							usage.rawInputTokens = usage.InputTokens - frameMoved
+							usage.rawCacheReadInputTokens = usage.CacheReadInputTokens + frameMoved
+						}
 					}
 					observer.ObserveGemini(rawBytes)
 					observeGeminiImageOutputs(c, rawBytes)
@@ -3186,7 +3221,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 						firstTokenMs = &ms
 					}
 
-					if isOAuth {
+					if isOAuth || rawToWrite != payload {
 						// SSE format requires double newline (\n\n) to separate events
 						_, _ = fmt.Fprintf(c.Writer, "data: %s\n\n", rawToWrite)
 					} else {

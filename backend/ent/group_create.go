@@ -982,6 +982,20 @@ func (_c *GroupCreate) SetReasoningEffortMappings(v []domain.ReasoningEffortMapp
 	return _c
 }
 
+// SetCacheReadToInputPercent sets the "cache_read_to_input_percent" field.
+func (_c *GroupCreate) SetCacheReadToInputPercent(v float64) *GroupCreate {
+	_c.mutation.SetCacheReadToInputPercent(v)
+	return _c
+}
+
+// SetNillableCacheReadToInputPercent sets the "cache_read_to_input_percent" field if the given value is not nil.
+func (_c *GroupCreate) SetNillableCacheReadToInputPercent(v *float64) *GroupCreate {
+	if v != nil {
+		_c.SetCacheReadToInputPercent(*v)
+	}
+	return _c
+}
+
 // SetProfitControlEnabled sets the "profit_control_enabled" field.
 func (_c *GroupCreate) SetProfitControlEnabled(v bool) *GroupCreate {
 	_c.mutation.SetProfitControlEnabled(v)
@@ -1353,6 +1367,10 @@ func (_c *GroupCreate) defaults() error {
 		v := group.DefaultReasoningEffortMappings
 		_c.mutation.SetReasoningEffortMappings(v)
 	}
+	if _, ok := _c.mutation.CacheReadToInputPercent(); !ok {
+		v := group.DefaultCacheReadToInputPercent
+		_c.mutation.SetCacheReadToInputPercent(v)
+	}
 	if _, ok := _c.mutation.ProfitControlEnabled(); !ok {
 		v := group.DefaultProfitControlEnabled
 		_c.mutation.SetProfitControlEnabled(v)
@@ -1589,6 +1607,9 @@ func (_c *GroupCreate) check() error {
 	}
 	if _, ok := _c.mutation.ReasoningEffortMappings(); !ok {
 		return &ValidationError{Name: "reasoning_effort_mappings", err: errors.New(`ent: missing required field "Group.reasoning_effort_mappings"`)}
+	}
+	if _, ok := _c.mutation.CacheReadToInputPercent(); !ok {
+		return &ValidationError{Name: "cache_read_to_input_percent", err: errors.New(`ent: missing required field "Group.cache_read_to_input_percent"`)}
 	}
 	if _, ok := _c.mutation.ProfitControlEnabled(); !ok {
 		return &ValidationError{Name: "profit_control_enabled", err: errors.New(`ent: missing required field "Group.profit_control_enabled"`)}
@@ -1913,6 +1934,10 @@ func (_c *GroupCreate) createSpec() (*Group, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.ReasoningEffortMappings(); ok {
 		_spec.SetField(group.FieldReasoningEffortMappings, field.TypeJSON, value)
 		_node.ReasoningEffortMappings = value
+	}
+	if value, ok := _c.mutation.CacheReadToInputPercent(); ok {
+		_spec.SetField(group.FieldCacheReadToInputPercent, field.TypeFloat64, value)
+		_node.CacheReadToInputPercent = value
 	}
 	if value, ok := _c.mutation.ProfitControlEnabled(); ok {
 		_spec.SetField(group.FieldProfitControlEnabled, field.TypeBool, value)
@@ -3195,6 +3220,24 @@ func (u *GroupUpsert) SetReasoningEffortMappings(v []domain.ReasoningEffortMappi
 // UpdateReasoningEffortMappings sets the "reasoning_effort_mappings" field to the value that was provided on create.
 func (u *GroupUpsert) UpdateReasoningEffortMappings() *GroupUpsert {
 	u.SetExcluded(group.FieldReasoningEffortMappings)
+	return u
+}
+
+// SetCacheReadToInputPercent sets the "cache_read_to_input_percent" field.
+func (u *GroupUpsert) SetCacheReadToInputPercent(v float64) *GroupUpsert {
+	u.Set(group.FieldCacheReadToInputPercent, v)
+	return u
+}
+
+// UpdateCacheReadToInputPercent sets the "cache_read_to_input_percent" field to the value that was provided on create.
+func (u *GroupUpsert) UpdateCacheReadToInputPercent() *GroupUpsert {
+	u.SetExcluded(group.FieldCacheReadToInputPercent)
+	return u
+}
+
+// AddCacheReadToInputPercent adds v to the "cache_read_to_input_percent" field.
+func (u *GroupUpsert) AddCacheReadToInputPercent(v float64) *GroupUpsert {
+	u.Add(group.FieldCacheReadToInputPercent, v)
 	return u
 }
 
@@ -4593,6 +4636,27 @@ func (u *GroupUpsertOne) SetReasoningEffortMappings(v []domain.ReasoningEffortMa
 func (u *GroupUpsertOne) UpdateReasoningEffortMappings() *GroupUpsertOne {
 	return u.Update(func(s *GroupUpsert) {
 		s.UpdateReasoningEffortMappings()
+	})
+}
+
+// SetCacheReadToInputPercent sets the "cache_read_to_input_percent" field.
+func (u *GroupUpsertOne) SetCacheReadToInputPercent(v float64) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetCacheReadToInputPercent(v)
+	})
+}
+
+// AddCacheReadToInputPercent adds v to the "cache_read_to_input_percent" field.
+func (u *GroupUpsertOne) AddCacheReadToInputPercent(v float64) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.AddCacheReadToInputPercent(v)
+	})
+}
+
+// UpdateCacheReadToInputPercent sets the "cache_read_to_input_percent" field to the value that was provided on create.
+func (u *GroupUpsertOne) UpdateCacheReadToInputPercent() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateCacheReadToInputPercent()
 	})
 }
 
@@ -6165,6 +6229,27 @@ func (u *GroupUpsertBulk) SetReasoningEffortMappings(v []domain.ReasoningEffortM
 func (u *GroupUpsertBulk) UpdateReasoningEffortMappings() *GroupUpsertBulk {
 	return u.Update(func(s *GroupUpsert) {
 		s.UpdateReasoningEffortMappings()
+	})
+}
+
+// SetCacheReadToInputPercent sets the "cache_read_to_input_percent" field.
+func (u *GroupUpsertBulk) SetCacheReadToInputPercent(v float64) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetCacheReadToInputPercent(v)
+	})
+}
+
+// AddCacheReadToInputPercent adds v to the "cache_read_to_input_percent" field.
+func (u *GroupUpsertBulk) AddCacheReadToInputPercent(v float64) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.AddCacheReadToInputPercent(v)
+	})
+}
+
+// UpdateCacheReadToInputPercent sets the "cache_read_to_input_percent" field to the value that was provided on create.
+func (u *GroupUpsertBulk) UpdateCacheReadToInputPercent() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateCacheReadToInputPercent()
 	})
 }
 

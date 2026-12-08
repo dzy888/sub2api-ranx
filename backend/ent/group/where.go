@@ -370,6 +370,11 @@ func MaxReasoningEffortOverLimit(v string) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldMaxReasoningEffortOverLimit, v))
 }
 
+// CacheReadToInputPercent applies equality check predicate on the "cache_read_to_input_percent" field. It's identical to CacheReadToInputPercentEQ.
+func CacheReadToInputPercent(v float64) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldCacheReadToInputPercent, v))
+}
+
 // ProfitControlEnabled applies equality check predicate on the "profit_control_enabled" field. It's identical to ProfitControlEnabledEQ.
 func ProfitControlEnabled(v bool) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldProfitControlEnabled, v))
@@ -2678,6 +2683,46 @@ func MaxReasoningEffortOverLimitEqualFold(v string) predicate.Group {
 // MaxReasoningEffortOverLimitContainsFold applies the ContainsFold predicate on the "max_reasoning_effort_over_limit" field.
 func MaxReasoningEffortOverLimitContainsFold(v string) predicate.Group {
 	return predicate.Group(sql.FieldContainsFold(FieldMaxReasoningEffortOverLimit, v))
+}
+
+// CacheReadToInputPercentEQ applies the EQ predicate on the "cache_read_to_input_percent" field.
+func CacheReadToInputPercentEQ(v float64) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldCacheReadToInputPercent, v))
+}
+
+// CacheReadToInputPercentNEQ applies the NEQ predicate on the "cache_read_to_input_percent" field.
+func CacheReadToInputPercentNEQ(v float64) predicate.Group {
+	return predicate.Group(sql.FieldNEQ(FieldCacheReadToInputPercent, v))
+}
+
+// CacheReadToInputPercentIn applies the In predicate on the "cache_read_to_input_percent" field.
+func CacheReadToInputPercentIn(vs ...float64) predicate.Group {
+	return predicate.Group(sql.FieldIn(FieldCacheReadToInputPercent, vs...))
+}
+
+// CacheReadToInputPercentNotIn applies the NotIn predicate on the "cache_read_to_input_percent" field.
+func CacheReadToInputPercentNotIn(vs ...float64) predicate.Group {
+	return predicate.Group(sql.FieldNotIn(FieldCacheReadToInputPercent, vs...))
+}
+
+// CacheReadToInputPercentGT applies the GT predicate on the "cache_read_to_input_percent" field.
+func CacheReadToInputPercentGT(v float64) predicate.Group {
+	return predicate.Group(sql.FieldGT(FieldCacheReadToInputPercent, v))
+}
+
+// CacheReadToInputPercentGTE applies the GTE predicate on the "cache_read_to_input_percent" field.
+func CacheReadToInputPercentGTE(v float64) predicate.Group {
+	return predicate.Group(sql.FieldGTE(FieldCacheReadToInputPercent, v))
+}
+
+// CacheReadToInputPercentLT applies the LT predicate on the "cache_read_to_input_percent" field.
+func CacheReadToInputPercentLT(v float64) predicate.Group {
+	return predicate.Group(sql.FieldLT(FieldCacheReadToInputPercent, v))
+}
+
+// CacheReadToInputPercentLTE applies the LTE predicate on the "cache_read_to_input_percent" field.
+func CacheReadToInputPercentLTE(v float64) predicate.Group {
+	return predicate.Group(sql.FieldLTE(FieldCacheReadToInputPercent, v))
 }
 
 // ProfitControlEnabledEQ applies the EQ predicate on the "profit_control_enabled" field.

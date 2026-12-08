@@ -54,7 +54,7 @@ func openAIWSQuotaUsageObserved(raw []byte) bool {
 // A certified refusal may still carry authoritative billable usage. Preserve
 // it as a failed attempt, separate from B and from earlier completed turns.
 // Missing/invalid counts stay unknown; an explicit valid zero pair is observed.
-func openAIWSQuotaRejectionUsageResult(raw []byte, model, upstreamModel string, headers http.Header, started time.Time) *OpenAIForwardResult {
+func openAIWSQuotaRejectionUsageResult(raw []byte, model, upstreamModel string, headers http.Header, started time.Time, cacheMoved int) *OpenAIForwardResult {
 	if !openAIWSQuotaUsageObserved(raw) {
 		return nil
 	}
@@ -72,6 +72,13 @@ func openAIWSQuotaRejectionUsageResult(raw []byte, model, upstreamModel string, 
 	var duration time.Duration
 	if !started.IsZero() {
 		duration = time.Since(started)
+	}
+	if cacheMoved > 0 {
+		usage.cacheReadConversionApplied = true
+		usage.cacheReadConversionMoved = cacheMoved
+		usage.cacheReadRawSet = true
+		usage.rawInputTokens = usage.InputTokens
+		usage.rawCacheReadInputTokens = usage.CacheReadInputTokens + cacheMoved
 	}
 	return &OpenAIForwardResult{
 		RequestID: requestID, Usage: usage, ObservedUsageOnError: true,

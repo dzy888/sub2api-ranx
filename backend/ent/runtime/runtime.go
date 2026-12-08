@@ -1303,6 +1303,10 @@ func init() {
 	groupDescReasoningEffortMappings := groupFields[68].Descriptor()
 	// group.DefaultReasoningEffortMappings holds the default value on creation for the reasoning_effort_mappings field.
 	group.DefaultReasoningEffortMappings = groupDescReasoningEffortMappings.Default.([]domain.ReasoningEffortMapping)
+	// groupDescCacheReadToInputPercent is the schema descriptor for cache_read_to_input_percent field.
+	groupDescCacheReadToInputPercent := groupFields[67].Descriptor()
+	// group.DefaultCacheReadToInputPercent holds the default value on creation for the cache_read_to_input_percent field.
+	group.DefaultCacheReadToInputPercent = groupDescCacheReadToInputPercent.Default.(float64)
 	// groupDescProfitControlEnabled is the schema descriptor for profit_control_enabled field.
 	groupDescProfitControlEnabled := groupFields[69].Descriptor()
 	// group.DefaultProfitControlEnabled holds the default value on creation for the profit_control_enabled field.

@@ -605,6 +605,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	}
 
 	usage := &OpenAIUsage{}
+	cacheReadPercent := cacheReadToInputPercent(c)
 	imageCounter := newOpenAIImageOutputCounter()
 	var firstTokenMs *int
 	responseID := ""
@@ -908,6 +909,13 @@ readLoop:
 			message = normalized
 		}
 
+		cacheUsageMoved := 0
+		if cacheReadPercent > 0 && bytes.Contains(message, []byte(`"usage"`)) {
+			if rewritten, moved := rewriteOpenAIUsageJSON(message, cacheReadPercent); moved > 0 {
+				message = rewritten
+				cacheUsageMoved = moved
+			}
+		}
 		eventType, eventResponseID, responseField := parseOpenAIWSEventEnvelope(message)
 		if eventType == "" {
 			continue
@@ -987,6 +995,13 @@ readLoop:
 		if openAIWSMessageShouldParseUsage(eventType, message) {
 			regionalMeterObserveUsage(ctx, message, eventType)
 			parseOpenAIWSResponseUsageFromCompletedEvent(message, usage)
+			if cacheUsageMoved > 0 {
+				usage.cacheReadConversionApplied = true
+				usage.cacheReadConversionMoved = cacheUsageMoved
+				usage.cacheReadRawSet = true
+				usage.rawInputTokens = usage.InputTokens
+				usage.rawCacheReadInputTokens = usage.CacheReadInputTokens + cacheUsageMoved
+			}
 		}
 		imageCounter.AddSSEData(message)
 

@@ -234,7 +234,9 @@ const profitOperationsBase = `WITH ` + profitOperationsCohort + `, event_rows AS
  CASE WHEN u.procurement_cost_snapshot IS NOT NULL THEN 'request_procurement_snapshot' ELSE COALESCE(c.cost_basis,'account_missing') END AS cost_basis,
  COALESCE(NULLIF(u.requested_model,''),u.model) AS public_model,
  usage_free_tier_quote(u.customer_cost_details,u.rate_multiplier) AS free_tier_quote,
- u.total_cost AS cost_base
+ CASE WHEN u.procurement_cost_snapshot->>'version'='1'
+   AND jsonb_typeof(u.procurement_cost_snapshot->'total_cost')='number'
+  THEN (u.procurement_cost_snapshot->>'total_cost')::numeric ELSE u.total_cost END AS cost_base
  FROM usage_logs u LEFT JOIN accounts_config c ON c.id=u.account_id
  LEFT JOIN provider_profit_charges e ON e.usage_log_id=u.id AND e.account_id=u.account_id AND e.local_created_at=u.created_at
  -- Resolve only channel and assignment here. Joining the timelines directly

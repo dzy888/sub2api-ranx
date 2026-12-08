@@ -1550,6 +1550,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	failureAccountSideEffectsApplied := false
 	var modelUnavailable atomic.Bool
 	var quotaRejectedResult *OpenAIForwardResult // Read only after Relay joins both directions.
+	relayUsageConverted := 0                     // 当前下行帧的缓存转输入量（relay 每帧回调）。
 	relayResult, relayExit := openaiwsv2.RunEntry(openaiwsv2.EntryInput{
 		Ctx:                ctx,
 		ClientConn:         policyClientConn,
@@ -1558,7 +1559,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		Options: openaiwsv2.RelayOptions{
 			BufferInitialRateLimits: s.openAILegacyCompatibility(),
 			WriteTimeout:            s.openAIWSWriteTimeout(),
-			Now:                     func() time.Time { return requesttiming.Now(ctx) },
+			CacheReadToInputPercent: cacheReadToInputPercent(c),
+			OnUsagePayloadConverted: func(moved int) {
+				relayUsageConverted = moved
+			},
+			Now: func() time.Time { return requesttiming.Now(ctx) },
 			BeforeUpstreamWrite: func(kind coderws.MessageType, payload []byte) {
 				if (kind == coderws.MessageText || kind == coderws.MessageBinary) && gjson.GetBytes(payload, "type").String() == "response.create" {
 					at := requesttiming.Now(ctx)
@@ -1637,6 +1642,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 						CacheReadKnown:              turn.Usage.CacheReadKnown,
 						cacheReadMediaObserved:      turn.Usage.ProtectionMediaObserved,
 						ImageOutputTokens:           turn.Usage.ImageOutputTokens,
+						cacheReadConversionApplied:  turn.Usage.CacheReadConversionApplied,
+						cacheReadConversionMoved:    turn.Usage.CacheReadConversionMoved,
+						cacheReadRawSet:             turn.Usage.CacheReadConversionApplied,
+						rawInputTokens:              turn.Usage.RawInputTokens,
+						rawCacheReadInputTokens:     turn.Usage.RawCacheReadInputTokens,
 					},
 					Model:                         turnRequestModel,
 					UpstreamModel:                 openAIWSDifferentModel(turnRequestModel, turnUpstreamModel),
@@ -1739,7 +1749,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 						if accepted := acceptedTurnStartedAt.Load(); accepted != nil {
 							started = *accepted
 						}
-						quotaRejectedResult = openAIWSQuotaRejectionUsageResult(payload, requestModel, upstreamModel, handshakeHeaders, started)
+						quotaRejectedResult = openAIWSQuotaRejectionUsageResult(payload, requestModel, upstreamModel, handshakeHeaders, started, relayUsageConverted)
 						code, typ, message := parseOpenAIWSErrorEventFields(quotaBody)
 						s.persistOpenAIWSRateLimitSignal(ctx, account, handshakeHeaders, quotaBody, code, typ, message, *activePolicyModel.Load())
 						failure := s.newOpenAIWSRateLimitFailoverError(account, handshakeHeaders, payload, message)
@@ -1827,6 +1837,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				CacheCreation30mInputTokens: turn.Usage.CacheCreation30mInputTokens,
 				CacheCreation12hInputTokens: turn.Usage.CacheCreation12hInputTokens,
 				CacheReadInputTokens:        turn.Usage.CacheReadInputTokens, ImageOutputTokens: turn.Usage.ImageOutputTokens,
+				cacheReadConversionApplied: turn.Usage.CacheReadConversionApplied,
+				cacheReadConversionMoved:   turn.Usage.CacheReadConversionMoved,
+				cacheReadRawSet:            turn.Usage.CacheReadConversionApplied,
+				rawInputTokens:             turn.Usage.RawInputTokens,
+				rawCacheReadInputTokens:    turn.Usage.RawCacheReadInputTokens,
 			},
 			UsageUnavailable: !turn.UsageObserved, ObservedUsageOnError: turn.UsageObserved,
 			Model: requestModel, UpstreamModel: openAIWSDifferentModel(requestModel, upstreamModel),
@@ -1866,6 +1881,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			CacheCreation12hInputTokens: relayResult.Usage.CacheCreation12hInputTokens,
 			CacheReadInputTokens:        relayResult.Usage.CacheReadInputTokens,
 			ImageOutputTokens:           relayResult.Usage.ImageOutputTokens,
+			cacheReadConversionApplied:  relayResult.Usage.CacheReadConversionApplied,
+			cacheReadConversionMoved:    relayResult.Usage.CacheReadConversionMoved,
+			cacheReadRawSet:             relayResult.Usage.CacheReadConversionApplied,
+			rawInputTokens:              relayResult.Usage.RawInputTokens,
+			rawCacheReadInputTokens:     relayResult.Usage.RawCacheReadInputTokens,
 		},
 		Model:                         resultRequestModel,
 		UpstreamModel:                 openAIWSDifferentModel(resultRequestModel, resultUpstreamModel),

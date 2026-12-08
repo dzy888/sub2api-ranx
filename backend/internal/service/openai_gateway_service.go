@@ -245,6 +245,14 @@ type OpenAIUsage struct {
 	CacheCreation5mTokens           int `json:"cache_creation_5m_tokens,omitempty"`
 	CacheCreation1hTokens           int `json:"cache_creation_1h_tokens,omitempty"`
 	cacheCreationInputTokensPresent bool
+
+	// 缓存命中转输入：raw* 保存首次转换前的原值，供账号成本统计使用。
+	cacheReadConversionApplied bool
+	cacheReadConversionMoved   int
+	cacheReadRawSet            bool
+	rawInputTokens             int
+	rawCacheReadInputTokens    int
+	rawImageCacheReadTokens    int
 }
 
 // OpenAIForwardResult represents the result of forwarding

@@ -16,6 +16,7 @@ import (
 
 	coderws "github.com/coder/websocket"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
@@ -38,6 +39,11 @@ type Usage struct {
 	CacheCreationInputTokens    int
 	CacheReadInputTokens        int
 	ImageOutputTokens           int
+	// 缓存命中转输入标记与原值，向 service 层透传，避免结算时二次转换。
+	CacheReadConversionApplied bool
+	CacheReadConversionMoved   int
+	RawInputTokens             int
+	RawCacheReadInputTokens    int
 }
 
 type RelayResult struct {
@@ -112,6 +118,11 @@ type RelayOptions struct {
 	// Nil keeps the built-in delta-based rule.
 	IsFirstTokenEvent func(eventType string, message []byte) bool
 	Now               func() time.Time
+	// CacheReadToInputPercent 命中转输入百分比（0-100），透传给下行帧与 usage。
+	CacheReadToInputPercent float64
+	// OnUsagePayloadConverted 在每帧 usage 转换后回调（未转换时 moved=0），
+	// 供回调方给基于原始帧构造的结果补上转换标记。
+	OnUsagePayloadConverted func(moved int)
 }
 
 type RelayTraceEvent struct {
@@ -372,7 +383,9 @@ func Relay(
 			markActivity,
 			onTrace,
 			exitCh,
-			options.BufferInitialRateLimits,
+			[]bool{options.BufferInitialRateLimits},
+			options.CacheReadToInputPercent,
+			options.OnUsagePayloadConverted,
 		)
 	}()
 	go runIdleWatchdog(relayCtx, nowFn, options.IdleTimeout, &lastActivity, onTrace, exitCh)
@@ -596,7 +609,9 @@ func runUpstreamToClient(
 	markActivity func(),
 	onTrace func(event RelayTraceEvent),
 	exitCh chan<- relayExitSignal,
-	bufferInitialRateLimits ...bool,
+	bufferInitialRateLimits []bool,
+	cacheReadToInputPercent float64,
+	onUsagePayloadConverted func(moved int),
 ) {
 	wroteDownstream := false
 	var pendingRateLimits [][]byte
@@ -630,6 +645,17 @@ func runUpstreamToClient(
 			return
 		}
 		markActivity()
+		// 缓存命中转输入：在回调和观测前改写，保证 regional/下游看到同一份 usage。
+		cacheUsageMoved := 0
+		if cacheReadToInputPercent > 0 && bytes.Contains(payload, []byte(`"usage"`)) {
+			if rewritten, moved := rewriteUsageCacheTokens(payload, cacheReadToInputPercent); moved > 0 {
+				payload = rewritten
+				cacheUsageMoved = moved
+			}
+		}
+		if onUsagePayloadConverted != nil {
+			onUsagePayloadConverted(cacheUsageMoved)
+		}
 		// Keep this frame's turn identity across callbacks and WriteFrame. A
 		// new response.create must not receive the prior turn's completion.
 		var turnWroteDownstream *atomic.Bool
@@ -690,10 +716,17 @@ func runUpstreamToClient(
 			if shouldFinalizePendingBareError(state, payload, eventType) {
 				emitTurnComplete(onTurnComplete, state, finalizePendingBareError(state, nowFn()))
 			}
-			observedEvent = observeUpstreamMessage(state, payload, startAt, nowFn, onUsageParseFailure)
+			observedEvent = observeUpstreamMessage(state, payload, startAt, nowFn, onUsageParseFailure, cacheUsageMoved)
 		case coderws.MessageBinary:
-			// Binary frames remain opaque for usage/result observation, but a JSON
-			// terminal still settles relay lifecycle. Otherwise the pending-turn
+			// Binary frames remain opaque, but JSON-encoded binary frames can still
+			// carry usage; convert and accumulate it so billing/display stay aligned.
+			if cacheUsageMoved > 0 || bytes.Contains(payload, []byte(`"usage"`)) {
+				binaryType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+				if binaryType != "" {
+					parseUsageAndAccumulate(state, payload, binaryType, onUsageParseFailure, cacheUsageMoved)
+				}
+			}
+			// A JSON terminal still settles relay lifecycle. Otherwise the pending-turn
 			// disconnect guard would turn an already-delivered terminal into a false
 			// missing-terminal failure when the upstream closes normally.
 			if isTerminalEvent(strings.TrimSpace(gjson.GetBytes(payload, "type").String())) {
@@ -836,6 +869,7 @@ func observeUpstreamMessage(
 	startAt time.Time,
 	nowFn func() time.Time,
 	onUsageParseFailure func(eventType string, usageRaw string),
+	cacheMoved int,
 ) observedUpstreamEvent {
 	if state == nil || len(message) == 0 {
 		return observedUpstreamEvent{}
@@ -867,7 +901,7 @@ func observeUpstreamMessage(
 			state.firstTokenMs = &ms
 		}
 	}
-	parsedUsage := parseUsageAndAccumulate(state, message, eventType, onUsageParseFailure)
+	parsedUsage := parseUsageAndAccumulate(state, message, eventType, onUsageParseFailure, cacheMoved)
 	observed := observedUpstreamEvent{
 		eventType:  eventType,
 		responseID: responseID,
@@ -1222,6 +1256,7 @@ func parseUsageAndAccumulate(
 	message []byte,
 	eventType string,
 	onParseFailure func(eventType string, usageRaw string),
+	cacheMoved int,
 ) Usage {
 	if state == nil || len(message) == 0 || !shouldParseUsage(eventType) {
 		return Usage{}
@@ -1323,6 +1358,12 @@ func parseUsageAndAccumulate(
 		ImageOutputTokens:           int(imageTokens),
 	}
 
+	if cacheMoved > 0 {
+		parsedUsage.CacheReadConversionApplied = true
+		parsedUsage.CacheReadConversionMoved = cacheMoved
+		parsedUsage.RawInputTokens = inputTokens
+		parsedUsage.RawCacheReadInputTokens = cachedTokens + cacheMoved
+	}
 	parsedUsage.ProtectionMediaObserved = state.turnUsage.ProtectionMediaObserved ||
 		state.turnUsage.ImageInputTokens > 0 || state.turnUsage.ImageOutputTokens > 0 ||
 		parsedUsage.ImageInputTokens > 0 || parsedUsage.ImageOutputTokens > 0
@@ -1395,6 +1436,12 @@ func mergeRelayUsageNonZero(dst *Usage, src Usage) {
 	if src.ImageOutputTokens > 0 {
 		dst.ImageOutputTokens = src.ImageOutputTokens
 	}
+	if src.CacheReadConversionApplied {
+		dst.CacheReadConversionApplied = true
+		dst.CacheReadConversionMoved = src.CacheReadConversionMoved
+		dst.RawInputTokens = src.RawInputTokens
+		dst.RawCacheReadInputTokens = src.RawCacheReadInputTokens
+	}
 }
 
 func finalizeRelayTurnUsage(state *relayState) Usage {
@@ -1410,8 +1457,49 @@ func finalizeRelayTurnUsage(state *relayState) Usage {
 	state.usage.CacheCreation12hInputTokens += turnUsage.CacheCreation12hInputTokens
 	state.usage.CacheReadInputTokens += turnUsage.CacheReadInputTokens
 	state.usage.ImageOutputTokens += turnUsage.ImageOutputTokens
+	if turnUsage.CacheReadConversionApplied {
+		state.usage.CacheReadConversionApplied = true
+		state.usage.CacheReadConversionMoved = turnUsage.CacheReadConversionMoved
+		state.usage.RawInputTokens += turnUsage.RawInputTokens
+		state.usage.RawCacheReadInputTokens += turnUsage.RawCacheReadInputTokens
+	}
 	state.turnUsage = Usage{}
 	return turnUsage
+}
+
+// rewriteUsageCacheTokens 下调下行帧 usage 中的缓存子集（input 总量保持不变）。
+func rewriteUsageCacheTokens(payload []byte, percent float64) ([]byte, int) {
+	for _, usagePath := range []string{"response.usage", "usage"} {
+		if !gjson.GetBytes(payload, usagePath).Exists() {
+			continue
+		}
+		for _, cachePath := range []string{
+			"input_tokens_details.cached_tokens",
+			"prompt_tokens_details.cached_tokens",
+			"cache_read_input_tokens",
+			"cached_tokens",
+		} {
+			fullPath := usagePath + "." + cachePath
+			cacheNode := gjson.GetBytes(payload, fullPath)
+			if !cacheNode.Exists() {
+				continue
+			}
+			cache := int(cacheNode.Int())
+			moved := int(math.Round(float64(cache) * percent / 100))
+			if moved > cache {
+				moved = cache
+			}
+			if moved <= 0 {
+				return payload, 0
+			}
+			updated, err := sjson.SetBytes(payload, fullPath, cache-moved)
+			if err != nil {
+				return payload, 0
+			}
+			return updated, moved
+		}
+	}
+	return payload, 0
 }
 
 func parseUsageIntField(value gjson.Result, required bool) (int, bool) {

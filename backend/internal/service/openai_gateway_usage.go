@@ -281,6 +281,13 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	}
 	logServiceTierBillingDowngrade("service.openai_gateway", account, result.RequestID, ApplyOpenAIServiceTierBillingResolution(billingAccount, result))
 
+	// 缓存命中转输入：下调 cache_read 子集（input_tokens 总量不变），结算与展示使用转换后的数值。
+	// 响应渲染路径若已转换过（usage 带标记），这里跳过，避免重复转换。
+	if percent := CacheReadToInputPercent(apiKey.Group); percent > 0 && !result.Usage.cacheReadConversionLanded() {
+		convertOpenAICacheReadToInput(&result.Usage, percent)
+	}
+	rawUsage := result.Usage
+
 	// OpenAI input_tokens 是总输入，包含缓存读取和缓存写入明细。
 	// 将三类 token 拆成互斥桶，避免缓存写入同时按普通输入和 cache_write 重复计费。
 	billingUsage := result.Usage
@@ -289,7 +296,11 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		billingUsage.CacheCreationInputTokens = 0
 		billingUsage.CacheCreation5mTokens, billingUsage.CacheCreation1hTokens = 0, 0
 		billingUsage.CacheCreation30mInputTokens, billingUsage.CacheCreation12hInputTokens = 0, 0
+		rawUsage.CacheCreationInputTokens = 0
+		rawUsage.CacheCreation5mTokens, rawUsage.CacheCreation1hTokens = 0, 0
+		rawUsage.CacheCreation30mInputTokens, rawUsage.CacheCreation12hInputTokens = 0, 0
 	}
+	rawStatsTokens := rawUsage.rawBillingUsageTokens()
 	tokens := billingUsage.billingUsageTokens()
 	actualInputTokens := tokens.InputTokens
 
@@ -641,7 +652,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		}
 		applyAccountStatsCost(ctx, usageLog, s.channelService, s.billingService,
 			account.ID, *apiKey.GroupID, result.UpstreamModel, result.Model,
-			tokens, statsBase, pricingAt,
+			rawStatsTokens, statsBase, pricingAt,
 			accountStatsLongContextPricingEnabled(longContextBillingGate) && !modelLongContextExempt, 1,
 		)
 		if freeTier && usageLog.AccountStatsCost == nil {
@@ -649,7 +660,17 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		}
 	}
 
-	captureGatewayProcurementCost(usageLog, account)
+	// gateway 账号的采购成本按转换前的真实 token 重算。
+	var procurementTotal *float64
+	if account.IsGateway() && result.Usage.cacheReadConversionApplied {
+		rawResult := *result
+		rawResult.Usage = result.Usage.rawUsageSnapshot()
+		if rawCost, err := s.calculateOpenAIRecordUsageCost(ctx, &rawResult, apiKey, billingModels, multiplier, imageMultiplier, videoMultiplier, baseMultiplier, rawStatsTokens, serviceTier, longContextBillingGate, modelLongContextExempt, pricingAt); err == nil && rawCost != nil {
+			total := rawCost.TotalCost
+			procurementTotal = &total
+		}
+	}
+	captureGatewayProcurementCost(usageLog, account, procurementTotal)
 	simpleModeKeyRateLimitOnly := simpleModeKeyRateLimitBillingEnabled(s.cfg, apiKey)
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !simpleModeKeyRateLimitOnly {
 		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")

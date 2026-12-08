@@ -11,6 +11,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestCaptureGatewayProcurementCostUsesRawTotalCost(t *testing.T) {
+	a := &Account{ID: 3, Platform: PlatformGateway, Type: AccountTypeGateway,
+		Credentials: map[string]any{GatewayUpstreamKindCredentialKey: "sub2api"}}
+	log := &UsageLog{Platform: PlatformOpenAI}
+	rawTotal := 0.42
+	captureGatewayProcurementCost(log, a, &rawTotal)
+	require.NotNil(t, log.ProcurementCostSnapshot)
+	require.NotNil(t, log.ProcurementCostSnapshot.TotalCost)
+	require.Equal(t, 0.42, *log.ProcurementCostSnapshot.TotalCost)
+}
+
 func TestProcurementSnapshotMixedTargetsThroughUsageWriters(t *testing.T) {
 	for _, writer := range []string{"gateway", "openai"} {
 		t.Run(writer, func(t *testing.T) {

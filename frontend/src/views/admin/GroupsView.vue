@@ -1287,6 +1287,24 @@
           </div>
         </div>
 
+        <!-- 缓存命中转输入 -->
+        <div class="border-t pt-4">
+          <label class="input-label">{{ t("admin.groups.cacheReadToInput.label") }}</label>
+          <input
+            v-model.number="createForm.cache_read_to_input_percent"
+            type="number"
+            step="0.1"
+            min="0"
+            max="100"
+            class="input"
+            placeholder="0"
+            :title="t('admin.groups.cacheReadToInput.hint')"
+          />
+          <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+            {{ t("admin.groups.cacheReadToInput.hint") }}
+          </p>
+        </div>
+
         <!-- 分组利润控制（五个平台 token 请求） -->
         <div v-if="isProfitControlPlatform(createForm.platform)" class="border-t pt-4">
           <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
@@ -2989,6 +3007,24 @@
               />
             </div>
           </div>
+        </div>
+
+        <!-- 缓存命中转输入 -->
+        <div class="border-t pt-4">
+          <label class="input-label">{{ t("admin.groups.cacheReadToInput.label") }}</label>
+          <input
+            v-model.number="editForm.cache_read_to_input_percent"
+            type="number"
+            step="0.1"
+            min="0"
+            max="100"
+            class="input"
+            placeholder="0"
+            :title="t('admin.groups.cacheReadToInput.hint')"
+          />
+          <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+            {{ t("admin.groups.cacheReadToInput.hint") }}
+          </p>
         </div>
 
         <!-- 分组利润控制（五个平台 token 请求） -->
@@ -5235,6 +5271,8 @@ const createForm = reactive({
   peak_start: "",
   peak_end: "",
   peak_rate_multiplier: 1.0,
+  // 缓存命中转输入百分比
+  cache_read_to_input_percent: 0,
   // 分组利润控制（五个 token 平台）；界面按百分比输入，提交时转小数
   profit_control_enabled: false,
   profit_min_margin_percent: 0,
@@ -5610,6 +5648,8 @@ const editForm = reactive({
   peak_start: "",
   peak_end: "",
   peak_rate_multiplier: 1.0,
+  // 缓存命中转输入百分比
+  cache_read_to_input_percent: 0,
   // 分组利润控制（五个 token 平台）；界面按百分比输入，提交时转小数
   profit_control_enabled: false,
   profit_min_margin_percent: 0,
@@ -5665,6 +5705,7 @@ type ImagePricingFormState = {
   peak_start: string;
   peak_end: string;
   peak_rate_multiplier: number;
+  cache_read_to_input_percent: number;
 };
 
 type VideoPricingFormState = {
@@ -6100,6 +6141,7 @@ const closeCreateModal = () => {
   createForm.peak_start = "";
   createForm.peak_end = "";
   createForm.peak_rate_multiplier = 1.0;
+  createForm.cache_read_to_input_percent = 0;
   createForm.profit_control_enabled = false;
   createForm.profit_min_margin_percent = 0;
   createForm.profit_safety_buffer_percent = 0;
@@ -6421,6 +6463,7 @@ const handleEdit = async (group: AdminGroup) => {
   editForm.peak_start = group.peak_start ?? "";
   editForm.peak_end = group.peak_end ?? "";
   editForm.peak_rate_multiplier = group.peak_rate_multiplier ?? 1.0;
+  editForm.cache_read_to_input_percent = group.cache_read_to_input_percent ?? 0;
   editForm.profit_control_enabled = group.profit_control_enabled ?? false;
   editForm.profit_min_margin_percent = decimalToPercent(
     group.profit_min_margin ?? 0,
@@ -6518,6 +6561,7 @@ const closeEditModal = () => {
   editForm.peak_start = "";
   editForm.peak_end = "";
   editForm.peak_rate_multiplier = 1.0;
+  editForm.cache_read_to_input_percent = 0;
   editForm.profit_control_enabled = false;
   editForm.profit_min_margin_percent = 0;
   editForm.profit_safety_buffer_percent = 0;
@@ -7042,6 +7086,7 @@ watch(
       editForm.peak_start = "";
       editForm.peak_end = "";
       editForm.peak_rate_multiplier = 1.0;
+      editForm.cache_read_to_input_percent = 0;
     }
   },
 );
