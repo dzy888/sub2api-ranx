@@ -549,8 +549,8 @@ func (s *GeminiMessagesCompatService) handleOpenAINonStreamingResponseFromGemini
 		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
 	}
 	if percent := cacheReadToInputPercent(c); percent > 0 {
-		if moved := convertClaudeCacheReadToInputTotal(usage, percent); moved > 0 && chatResp.Usage != nil && chatResp.Usage.PromptTokensDetails != nil {
-			chatResp.Usage.PromptTokensDetails.CachedTokens = max(chatResp.Usage.PromptTokensDetails.CachedTokens-moved, 0)
+		if moved := convertClaudeCacheReadToInputTotal(usage, percent); moved > 0 && responsesResp.Usage != nil && responsesResp.Usage.InputTokensDetails != nil {
+			responsesResp.Usage.InputTokensDetails.CachedTokens = max(responsesResp.Usage.InputTokensDetails.CachedTokens-moved, 0)
 		}
 	}
 

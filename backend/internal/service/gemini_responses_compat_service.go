@@ -302,35 +302,6 @@ func applyGeminiResponsesToolChoice(body []byte, raw json.RawMessage) ([]byte, e
 	return sjson.SetBytes(body, "toolConfig.functionCallingConfig", config)
 }
 
-func (s *GeminiMessagesCompatService) handleResponsesNonStreamingResponseFromGemini(c *gin.Context, resp *http.Response, model string, isOAuth bool, options *geminiResponsesOptions) (*ClaudeUsage, error) {
-	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, openAITooLargeError)
-	if err != nil {
-		return nil, err
-	}
-	body = unwrapIfNeeded(isOAuth, body)
-	var upstream map[string]any
-	if err := json.Unmarshal(body, &upstream); err != nil {
-		return nil, s.writeGeminiResponsesError(c, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
-	}
-	if err := validateGeminiResponsesResult(upstream); err != nil {
-		return nil, s.writeGeminiResponsesError(c, http.StatusBadGateway, "upstream_error", err.Error())
-	}
-	response, usage, err := geminiResponseToResponses(upstream, model, body, nil)
-	if err != nil {
-		return nil, s.writeGeminiResponsesError(c, http.StatusBadGateway, "upstream_error", "Failed to convert upstream response")
-	}
-	if percent := cacheReadToInputPercent(c); percent > 0 {
-		if moved := convertClaudeCacheReadToInputTotal(usage, percent); moved > 0 && response.Usage != nil && response.Usage.InputTokensDetails != nil {
-			response.Usage.InputTokensDetails.CachedTokens = max(response.Usage.InputTokensDetails.CachedTokens-moved, 0)
-		}
-	}
-	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-	if err := writeGeminiResponsesJSON(c, response, options); err != nil {
-		return nil, err
-	}
-	return usage, nil
-}
-
 func validateGeminiResponsesResult(upstream map[string]any) error {
 	if upstream["error"] != nil || extractGeminiFinishReason(upstream) == "" {
 		return fmt.Errorf("gemini response has no valid completion result")
