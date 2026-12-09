@@ -44,7 +44,7 @@ func (*OpenAIWSSSEIncompleteError) Error() string {
 func (e *OpenAIWSSSEIncompleteError) Unwrap() error { return e.cause }
 
 func isOpenAIWSSSEControlMetadata(eventType string) bool {
-	return eventType == "codex.rate_limits" || eventType == "codex.response.metadata"
+	return eventType == "codex.rate_limits" || eventType == "codex.response.metadata" || eventType == "response.metadata"
 }
 
 func (e *OpenAIWSSSEIncompleteError) detail() string {

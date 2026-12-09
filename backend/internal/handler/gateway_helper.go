@@ -194,6 +194,27 @@ func NewConcurrencyHelper(concurrencyService *service.ConcurrencyService, pingFo
 // wrapReleaseOnDone ensures release runs at most once and still triggers on context cancellation.
 // 用于避免客户端断开或上游超时导致的并发槽位泄漏。
 // 优化：基于 context.AfterFunc 注册回调，避免每请求额外守护 goroutine。
+// combineSlotReleases 把「会话槽位」和「账号槽位」的释放合并成一个幂等函数。
+//
+// 必须在包装前把账号释放函数保存到局部变量：闭包里再引用被重新赋值的变量
+// （accountRelease = sync.OnceFunc(...) 之后再调用 accountRelease()）会在
+// sync.Once.Do 内部递归调用自己。sync.Once 的互斥锁不可重入，会永久阻塞，
+// 于是「停止心跳 + 删除 Redis 账号槽位」永远执行不到，账号并发数就会一直
+// 挂在高位不下降。
+func combineSlotReleases(accountRelease, sessionRelease func()) func() {
+	if sessionRelease == nil {
+		return accountRelease
+	}
+	if accountRelease == nil {
+		return sync.OnceFunc(sessionRelease)
+	}
+	accountReleaseOnce := accountRelease
+	return sync.OnceFunc(func() {
+		sessionRelease()
+		accountReleaseOnce()
+	})
+}
+
 func wrapReleaseOnDone(ctx context.Context, releaseFunc func()) func() {
 	if releaseFunc == nil {
 		return nil
@@ -585,18 +606,59 @@ func (h *ConcurrencyHelper) waitForSlotWithPing(c *gin.Context, slotType string,
 
 // waitForSlotWithPingTimeout waits for a concurrency slot with a custom timeout.
 func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType string, id int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool, tryImmediate bool) (func(), error) {
+	return h.waitForSlotWithPingAcquire(c, slotType, maxConcurrency, timeout, isStream, streamStarted, tryImmediate,
+		func(ctx context.Context) (*service.AcquireResult, error) {
+			if slotType == "user" {
+				return h.concurrencyService.AcquireUserSlot(ctx, id, maxConcurrency)
+			}
+			return h.concurrencyService.AcquireAccountSlot(ctx, id, maxConcurrency)
+		})
+}
+
+// AcquireSessionSlotWithWaitTimeout 获取「账号 + 会话」维度的槽位，超时前按退避重试。
+// 命中上限时保持排队而不是直接报错，行为与账号槽位一致。
+func (h *ConcurrencyHelper) AcquireSessionSlotWithWaitTimeout(c *gin.Context, accountID int64, scope string, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool) (func(), error) {
+	release, _, err := h.AcquireSessionSlotWithOverflowWaitTimeout(c, accountID, scope, maxConcurrency, timeout, isStream, streamStarted)
+	return release, err
+}
+
+// AcquireSessionSlotWithOverflowWaitTimeout 与上者相同，但本会话已满时会溢出到同账号
+// 的其它空闲会话，并回报实际占用的 scope。避免并发卡在热点会话上排队、其它会话闲置。
+func (h *ConcurrencyHelper) AcquireSessionSlotWithOverflowWaitTimeout(c *gin.Context, accountID int64, scope string, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool) (func(), string, error) {
+	usedScope := scope
+	release, err := h.waitForSlotWithPingAcquire(c, "session", maxConcurrency, timeout, isStream, streamStarted, true,
+		func(ctx context.Context) (*service.AcquireResult, error) {
+			result, actual, acquireErr := h.concurrencyService.AcquireSessionSlotWithOverflow(ctx, accountID, scope, maxConcurrency, sessionOverflowScanLimit)
+			if actual != "" {
+				usedScope = actual
+			}
+			return result, acquireErr
+		})
+	return release, usedScope, err
+}
+
+// AcquireSessionSlotWaitTimeout 与 AcquireSessionSlotWithOverflowWaitTimeout
+// 相同，但不允许溢出到同账号的其它会话。
+//
+// 会话池模式（账号配置了并发会话数）下，scope 就是出站 session_id 对应的桶；
+// 溢出会让请求落到别的桶的配额上，却仍声明自己的 session_id，上游看到的单会话
+// 并发就会超过配置上限。
+func (h *ConcurrencyHelper) AcquireSessionSlotWaitTimeout(c *gin.Context, accountID int64, scope string, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool) (func(), error) {
+	return h.waitForSlotWithPingAcquire(c, "session", maxConcurrency, timeout, isStream, streamStarted, true,
+		func(ctx context.Context) (*service.AcquireResult, error) {
+			return h.concurrencyService.AcquireSessionSlot(ctx, accountID, scope, maxConcurrency)
+		})
+}
+
+// sessionOverflowScanLimit 是会话溢出时最多检查的同账号会话数。
+const sessionOverflowScanLimit = 64
+
+func (h *ConcurrencyHelper) waitForSlotWithPingAcquire(c *gin.Context, slotType string, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool, tryImmediate bool, acquireSlot func(context.Context) (*service.AcquireResult, error)) (func(), error) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 	defer cancel()
 
-	acquireSlot := func() (*service.AcquireResult, error) {
-		if slotType == "user" {
-			return h.concurrencyService.AcquireUserSlot(ctx, id, maxConcurrency)
-		}
-		return h.concurrencyService.AcquireAccountSlot(ctx, id, maxConcurrency)
-	}
-
 	if tryImmediate {
-		result, err := acquireSlot()
+		result, err := acquireSlot(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -658,7 +720,7 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType 
 
 		case <-timer.C:
 			// Try to acquire slot
-			result, err := acquireSlot()
+			result, err := acquireSlot(ctx)
 			if err != nil {
 				return nil, err
 			}

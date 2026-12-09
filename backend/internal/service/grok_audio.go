@@ -235,7 +235,7 @@ func (s *OpenAIGatewayService) openGrokVoiceWebSocket(ctx context.Context, accou
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
-	conn, status, respHeaders, err := s.getOpenAIWSPassthroughDialer().Dial(ctx, u.String(), headers, proxyURL)
+	conn, status, respHeaders, err := s.getOpenAIWSPassthroughDialer().Dial(ctx, u.String(), headers, proxyURL, nil)
 	if err != nil {
 		body, handshakeHeaders := grokRealtimeHandshakeEvidence(err, respHeaders)
 		return nil, &GrokRealtimeDialError{StatusCode: status, ResponseBody: body, ResponseHeaders: handshakeHeaders, Err: err}
@@ -433,7 +433,7 @@ func (s *OpenAIGatewayService) ProbeGrokRealtime(ctx context.Context, account *A
 		proxyURL = account.Proxy.URL()
 	}
 	dialer := s.getOpenAIWSPassthroughDialer()
-	conn, _, _, err := dialer.Dial(ctx, u.String(), headers, proxyURL)
+	conn, _, _, err := dialer.Dial(ctx, u.String(), headers, proxyURL, nil)
 	if err != nil {
 		return err
 	}

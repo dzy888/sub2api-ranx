@@ -66,6 +66,21 @@
 - 用量记录仅返回请求自身的用量、计费快照及关联 ID，不嵌入用户 API Key、账户凭证或用户财务资料。优惠码使用记录及公告阅读记录也只返回记录字段与用户 ID。
 - 请求错误详情等敏感运维数据有单独权限。全站读取权限仍可能包含业务敏感数据，应只授予任务确实需要的项。
 
+## OpenAI OAuth 额度只读查询
+
+在同一条账户规则中勾选 `openai.quota.read`、目标分组、`oauth` 类型和 `openai` 平台，即可使用：
+
+```http
+GET /api/v1/admin/openai/accounts/123/quota
+x-api-key: <SCOPED_ADMIN_KEY>
+```
+
+服务端按数据库中账号的分组、平台和类型验权；其他分组、其他类型或不存在的账号返回 404，未授予该权限返回 403。权限只开放这条 GET，不包含额度刷新 POST、消耗重置次数、令牌刷新或完整账号读取权限。
+
+停调度或处于交付到期保护中的账号也可以查询。受限查询使用已保存的 OAuth Access Token，通过账号配置的代理向 OpenAI 发起一次实时额度 GET；不刷新 Token、不写额度快照、不恢复限流、不通知自动重置，也不改变调度状态。Token 缺失或上游拒绝时返回错误，需要通过独立授权流程修复凭据。
+
+成功沿用现有响应封装，`data.rate_limit.allowed` 和 `data.rate_limit.limit_reached` 是 OpenAI 实际返回的布尔值，`data.usage_cache_persisted=false`。上游缺失或返回非布尔标志时返回 502，不补造默认值；响应不返回 OAuth Token 或上游错误原文。代理副本和 Spark 关联账号还要求其凭据源账号处于同一密钥的额度查询授权范围，副本继续使用自己绑定的代理。
+
 ## 密钥存储、轮换与撤销
 
 完整密钥由随机字节生成，数据库保存 SHA-256 摘要及用于展示和定位的前缀，不保存可供重显的完整密钥。客户端应把密钥放入密钥管理器或运行环境的秘密变量中。
@@ -84,6 +99,30 @@
 - `ids` 可回显已选代理，一次最多 100 个不同 ID，按请求顺序返回实际存在的记录。
 
 受限账户写入与 Codex 导入支持 `proxy_mode`：`direct`（直连）、`specified`（正数 `proxy_id`）、`random`（随机）、`least_used`（最少使用）。自动选择由服务端在账户写事务内从启用且未过期的代理中完成，无可用代理则失败。自动模式不能同时指定正数 `proxy_id`；旧字段 `random_proxy: true` 兼容随机模式，不能与其他模式冲突。随机候选查询与写入时自动选择是两个独立行为。
+
+## 按请求分散代理组
+
+受限 Key 在同一条 OpenAI OAuth 分组规则中拥有 `accounts.network` 后，可通过原账号更新接口绑定代理组。账号可以保持停调度，服务端按字段合并 `extra`，保留其余配置：
+
+```http
+PUT /api/v1/admin/accounts/123
+x-api-key: <SCOPED_ADMIN_KEY>
+Content-Type: application/json
+
+{"extra":{"openai_proxy_mode":"request","openai_proxy_ids":[11,22]}}
+```
+
+模式支持现有的 `request` 和 `single`。代理组复用现有校验：请求模式必须有启用且未过期的代理，代理不存在、停用、过期或账号使用不兼容的固定/托管授权时返回错误，不保存失败配置。代理副本继续遵守固定出口限制。
+
+拥有 `accounts.read` 的同一把 Key 可用 `GET /api/v1/admin/accounts/123` 读回 `extra.openai_proxy_mode` 和 `extra.openai_proxy_ids`，核对后再通过独立调度权限开启账号。读回不包含代理凭据或其他私有扩展字段。账号创建和 Codex 导入的字段约定不变。
+
+完整管理员可在账号 `extra` 中另设 `openai_request_proxy_session_affinity: true`，让 HTTP Responses 在所选代理组内按会话保持出口。新会话继续按在途负载分配，缺少有效会话标识的请求仍逐次分配。绑定按账号和 API Key 隔离，空闲 30 分钟或进程重启后重新分配。代理失效后，待该会话已有请求结束，再从配置的健康出口重选。
+
+受限管理 Key 可在具有 `accounts.network` 的更新请求中同时写入和回读此布尔字段。仅对具有有效 OpenAI OAuth `request` 代理组的账号接受 `true`。关闭代理组时须显式写入 `false` 或移除字段。
+
+Push 的规则应包含目标分组、平台 `openai`、类型 `oauth`，以及 `accounts.network`、`accounts.read`；预检账号清理还需要 `accounts.delete`。这些配置须由管理员在部署后为对应 Key 授权。
+
+Push 可在同一账号更新接口的 `extra` 中设置 `openai_request_timezone_mode: "fixed"` 和 `openai_request_timezone: "Asia/Singapore"`。时区须在 Sub2API 支持的 IANA 时区列表内。暂停账号也可更新，且可用 `accounts.read` 回读这两个字段后再启用调度。
 
 ## Codex 会话导入
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"math"
 	"net/http"
 	"sort"
@@ -91,6 +92,8 @@ type openAIWSAcquireRequest struct {
 	ForceNewConn bool
 	// ForcePreferredConn: 强制本次只使用 PreferredConnID，禁止漂移到其它连接。
 	ForcePreferredConn bool
+	// TLSProfile 非空时使用该 TLS 指纹拨号（OpenAI 收敛账号的 rustls 近似）。
+	TLSProfile *tlsfingerprint.Profile
 }
 
 type openAIWSHandshakeCompatibilityKey struct {
@@ -1141,9 +1144,10 @@ func (p *openAIWSConnPool) Acquire(ctx context.Context, req openAIWSAcquireReque
 		req.timezoneBinding, _ = ctx.Value(requestTimezoneEgressKey{}).(*requestTimezoneBinding)
 	}
 	if b := req.timezoneBinding; b != nil && b.service.settingService.GetOpenAIRequestTimezoneEnabled(ctx, false) {
-		req.timezoneMode = "manual"
-		if b.service.settingService.GetOpenAIRequestTimezoneAuto(ctx, false) {
+		if b.service.requestTimezoneFollowsEgress(ctx, b.account) {
 			req.timezoneMode = "auto"
+		} else {
+			req.timezoneMode = "manual:" + b.account.OpenAIRequestTimezone()
 		}
 	}
 	if p != nil {
@@ -2302,7 +2306,7 @@ func (p *openAIWSConnPool) dialConn(ctx context.Context, req openAIWSAcquireRequ
 		accountIDForCapture = req.Account.ID
 	}
 	finishCapture := captureOpenAIWSHandshake(ctx, accountIDForCapture, req.WSURL)
-	conn, status, handshakeHeaders, err := p.clientDialer.Dial(ctx, req.WSURL, headers, req.ProxyURL)
+	conn, status, handshakeHeaders, err := p.clientDialer.Dial(ctx, req.WSURL, headers, req.ProxyURL, req.TLSProfile)
 	captureErr := err
 	if captureErr == nil && conn == nil {
 		captureErr = errors.New("openai ws dialer returned nil connection")

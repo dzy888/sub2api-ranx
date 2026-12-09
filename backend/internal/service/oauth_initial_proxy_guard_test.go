@@ -150,7 +150,7 @@ func TestInitialProxyWebsocketRejectsBlockedRoute(t *testing.T) {
 	a := initialProxyAccountFixture()
 	a.Proxy = nil
 	a.GuardInitialProxy()
-	conn, _, _, err := newDefaultOpenAIWSClientDialer().Dial(context.Background(), "ws://127.0.0.1:1", nil, a.Proxy.URL())
+	conn, _, _, err := newDefaultOpenAIWSClientDialer().Dial(context.Background(), "ws://127.0.0.1:1", nil, a.Proxy.URL(), nil)
 	require.ErrorContains(t, err, "invalid websocket proxy URL")
 	require.Nil(t, conn)
 }

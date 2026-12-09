@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -138,7 +139,7 @@ type openAIWSReaderLoopFakeDialer struct {
 	conns []*openAIWSReaderLoopFakeConn
 }
 
-func (d *openAIWSReaderLoopFakeDialer) Dial(context.Context, string, http.Header, string) (openAIWSClientConn, int, http.Header, error) {
+func (d *openAIWSReaderLoopFakeDialer) Dial(context.Context, string, http.Header, string, *tlsfingerprint.Profile) (openAIWSClientConn, int, http.Header, error) {
 	conn := newOpenAIWSReaderLoopFakeConn()
 	d.mu.Lock()
 	d.conns = append(d.conns, conn)
@@ -553,7 +554,7 @@ func TestOpenAIWSConnReaderLoop_ReadTimeoutAbortsWithoutCloseHandshake(t *testin
 	}))
 	defer server.Close()
 
-	ws, _, _, err := newDefaultOpenAIWSClientDialer().Dial(context.Background(), "ws"+strings.TrimPrefix(server.URL, "http"), nil, "")
+	ws, _, _, err := newDefaultOpenAIWSClientDialer().Dial(context.Background(), "ws"+strings.TrimPrefix(server.URL, "http"), nil, "", nil)
 	require.NoError(t, err)
 	conn := newOpenAIWSConn("rl_read_timeout_abort", 1, ws, nil)
 	defer conn.close()
@@ -707,7 +708,7 @@ func TestOpenAIWSConnReaderLoop_RealConnAnswersServerPingWhileIdle(t *testing.T)
 	}))
 	defer server.Close()
 
-	ws, _, _, err := newDefaultOpenAIWSClientDialer().Dial(context.Background(), "ws"+strings.TrimPrefix(server.URL, "http"), nil, "")
+	ws, _, _, err := newDefaultOpenAIWSClientDialer().Dial(context.Background(), "ws"+strings.TrimPrefix(server.URL, "http"), nil, "", nil)
 	require.NoError(t, err)
 	conn := newOpenAIWSConn("rl_real", 1, ws, nil)
 	defer conn.close()

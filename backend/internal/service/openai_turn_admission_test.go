@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -172,7 +173,7 @@ func TestOpenAITurnAdmissionSimpleModeDoesNotRequireGroupMembership(t *testing.T
 
 type turnAdmissionDialerFunc func(context.Context, string, http.Header, string) (openAIWSClientConn, int, http.Header, error)
 
-func (f turnAdmissionDialerFunc) Dial(ctx context.Context, url string, headers http.Header, proxy string) (openAIWSClientConn, int, http.Header, error) {
+func (f turnAdmissionDialerFunc) Dial(ctx context.Context, url string, headers http.Header, proxy string, _ *tlsfingerprint.Profile) (openAIWSClientConn, int, http.Header, error) {
 	return f(ctx, url, headers, proxy)
 }
 
@@ -260,7 +261,7 @@ func TestOpenAITurnAdmissionFailureInvalidatesOnlyCurrentSessionState(t *testing
 
 	require.NoError(t, store.BindResponseAccount(context.Background(), groupID, "resp_rejected", 901, time.Hour))
 	store.BindResponseConn("resp_rejected", "conn-rejected", time.Hour)
-	store.BindSessionTurnState(groupID, "session-rejected", "turn-state", time.Hour)
+	store.BindSessionTurnStateForAccount(groupID, 901, "session-rejected", "turn-state", time.Hour)
 	store.BindSessionConn(groupID, "session-rejected", "conn-rejected", time.Hour)
 
 	require.NoError(t, store.BindResponseAccount(context.Background(), groupID, "resp-unrelated", 902, time.Hour))
@@ -282,7 +283,7 @@ func TestOpenAITurnAdmissionFailureInvalidatesOnlyCurrentSessionState(t *testing
 	require.Zero(t, accountID)
 	_, responseConnExists := store.GetResponseConn("resp_rejected")
 	require.False(t, responseConnExists)
-	_, turnStateExists := store.GetSessionTurnState(groupID, "session-rejected")
+	_, turnStateExists := store.GetSessionTurnStateForAccount(groupID, 901, "session-rejected")
 	require.False(t, turnStateExists)
 	_, sessionConnExists := store.GetSessionConn(groupID, "session-rejected")
 	require.False(t, sessionConnExists)
@@ -334,7 +335,7 @@ func TestOpenAITurnAdmissionFailureCleanupUnwrapsClientCloseError(t *testing.T) 
 
 	require.NoError(t, store.BindResponseAccount(context.Background(), groupID, responseID, 904, time.Hour))
 	store.BindResponseConn(responseID, "conn-wrapped-admission", time.Hour)
-	store.BindSessionTurnState(groupID, sessionHash, "turn-state-wrapped", time.Hour)
+	store.BindSessionTurnStateForAccount(groupID, 904, sessionHash, "turn-state-wrapped", time.Hour)
 	store.BindSessionConn(groupID, sessionHash, "conn-wrapped-admission", time.Hour)
 
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -359,7 +360,7 @@ func TestOpenAITurnAdmissionFailureCleanupUnwrapsClientCloseError(t *testing.T) 
 	require.Zero(t, accountID)
 	_, responseConnExists := store.GetResponseConn(responseID)
 	require.False(t, responseConnExists)
-	_, turnStateExists := store.GetSessionTurnState(groupID, sessionHash)
+	_, turnStateExists := store.GetSessionTurnStateForAccount(groupID, 904, sessionHash)
 	require.False(t, turnStateExists)
 	_, sessionConnExists := store.GetSessionConn(groupID, sessionHash)
 	require.False(t, sessionConnExists)

@@ -49,8 +49,9 @@ func (b *httpBridgeIsolationBody) Close() error {
 }
 
 type httpBridgeIsolationRequest struct {
-	input []string
-	state string
+	input       []string
+	state       string
+	stateInBody bool
 }
 
 type httpBridgeIsolationUpstream struct {
@@ -100,7 +101,7 @@ func (u *httpBridgeIsolationUpstream) Do(req *http.Request, _ string, _ int64, _
 		return nil, fmt.Errorf("missing bridge input")
 	}
 	u.mu.Lock()
-	u.requests = append(u.requests, httpBridgeIsolationRequest{input: texts, state: req.Header.Get(openAIWSTurnStateHeader)})
+	u.requests = append(u.requests, httpBridgeIsolationRequest{input: texts, state: req.Header.Get(openAIWSTurnStateHeader), stateInBody: gjson.GetBytes(body, "client_metadata."+openAIWSTurnStateHeader).Exists()})
 	u.mu.Unlock()
 
 	id := texts[0]
@@ -206,6 +207,8 @@ func TestOpenAIWSHTTPBridgeSessionIsolationAcrossSameSessionHash(t *testing.T) {
 		clients = append(clients, conn)
 		payload := fmt.Sprintf(`{"type":"response.create","model":"gpt-5","prompt_cache_key":%q,"client_metadata":{"thread_id":%q},"input":%q}`, id+"-cache", id+"-thread", id)
 		require.NoError(t, conn.Write(ctx, coderws.MessageText, []byte(payload)))
+		metadata := readEvent(conn, "response.metadata")
+		require.Equal(t, "turn-"+id, gjson.GetBytes(metadata, "headers."+openAIWSTurnStateHeader).String())
 		readEvent(conn, "response.created")
 		readEvent(conn, "response.output_item.added")
 	}
@@ -216,8 +219,13 @@ func TestOpenAIWSHTTPBridgeSessionIsolationAcrossSameSessionHash(t *testing.T) {
 		require.Equal(t, "resp_"+id+"_1", gjson.GetBytes(event, "response.id").String())
 	}
 	for i, id := range []string{"alpha", "beta"} {
-		payload := fmt.Sprintf(`{"type":"response.create","model":"gpt-5","previous_response_id":%q,"input":[{"type":"function_call_output","call_id":%q,"output":%q}]}`, "resp_"+id+"_1", "call_"+id, id+"-result")
+		metadata := ""
+		if i == 0 {
+			metadata = fmt.Sprintf(`"client_metadata":{"x-codex-turn-state":%q},`, "turn-"+id)
+		}
+		payload := fmt.Sprintf(`{"type":"response.create","model":"gpt-5","previous_response_id":%q,%s"input":[{"type":"function_call_output","call_id":%q,"output":%q}]}`, "resp_"+id+"_1", metadata, "call_"+id, id+"-result")
 		require.NoError(t, clients[i].Write(ctx, coderws.MessageText, []byte(payload)))
+		readEvent(clients[i], "response.metadata")
 		readEvent(clients[i], "response.created")
 		event := readEvent(clients[i], "response.completed")
 		require.Equal(t, "resp_"+id+"_2", gjson.GetBytes(event, "response.id").String())
@@ -239,7 +247,7 @@ func TestOpenAIWSHTTPBridgeSessionIsolationAcrossSameSessionHash(t *testing.T) {
 		{input: []string{"alpha"}},
 		{input: []string{"beta"}},
 		{input: []string{"alpha", "call_alpha", "alpha-result"}, state: "turn-alpha"},
-		{input: []string{"beta", "call_beta", "beta-result"}, state: "turn-beta"},
+		{input: []string{"beta", "call_beta", "beta-result"}},
 	}, requests)
 	gotState, ok := stateStore.GetSessionTurnState(groupID, seedHash)
 	require.True(t, ok)

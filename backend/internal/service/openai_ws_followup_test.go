@@ -62,6 +62,148 @@ func TestOpenAIWSHTTPBridgeCompletedUsageSurvivesControlCancel(t *testing.T) {
 	require.Empty(t, results)
 }
 
+// Codex rust-v0.174.0, codex-api/src/sse/responses.rs, keeps reading when
+// response.completed has no response object.
+func TestOpenAIWSManagedIgnoresEmptyCompletedEvents(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cfg := passthroughLifecycleConfig()
+	cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 4
+	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 4
+	upstream := newStagedPassthroughConn()
+	svc := newPassthroughLifecycleService(cfg, upstream)
+	pool := newOpenAIWSConnPool(cfg)
+	pool.setClientDialerForTest(&stagedPassthroughDialer{conn: &ingressDrainTestConn{upstream}})
+	defer pool.Close()
+	svc.openaiWSPool = pool
+	account := passthroughLifecycleAccount()
+	account.Extra["openai_apikey_responses_websockets_v2_mode"] = OpenAIWSIngressModeCtxPool
+	results := make(chan *OpenAIForwardResult, 1)
+	server, _ := startPassthroughLifecycleServer(t, ctx, svc, account, &OpenAIWSIngressHooks{
+		AfterTurn: func(_ int, result *OpenAIForwardResult, _ error) { results <- result },
+	})
+	defer server.Close()
+	client := dialPassthroughLifecycleClient(t, server)
+	defer func() { _ = client.CloseNow() }()
+	requirePassthroughUpstreamWrite(t, upstream, time.Second)
+	upstream.Send(`{"type":"response.completed"}`)
+	upstream.Send(`{"type":"response.completed","response":null}`)
+	upstream.Send(`{"type":"response.completed","response":{"id":"resp_valid","model":"gpt-5","usage":{"input_tokens":3,"output_tokens":2}}}`)
+	frame, err := readPassthroughLifecycleFrame(t, client, time.Second)
+	require.NoError(t, err)
+	require.Contains(t, string(frame), `"id":"resp_valid"`)
+	select {
+	case result := <-results:
+		require.NotNil(t, result)
+		require.Equal(t, "resp_valid", result.RequestID)
+		require.Equal(t, 3, result.Usage.InputTokens)
+		require.Equal(t, 2, result.Usage.OutputTokens)
+	case <-ctx.Done():
+		t.Fatal("valid completion was not committed")
+	}
+}
+
+// Wire contract: openai/codex rust-v0.174.0,
+// codex-api/src/endpoint/responses_websocket.rs.
+func TestOpenAIWSManagedCodexInterrupt(t *testing.T) {
+	const created = `{"type":"response.created","response":{"id":"resp_active","model":"gpt-5"}}`
+	const completed = `{"type":"response.completed","response":{"id":"resp_active","model":"gpt-5","usage":{"input_tokens":1,"output_tokens":2}}}`
+	const interrupt = `{"type":"response.interrupt","response_id":"resp_active","mode":"discard_partial_items"}`
+	const accepted = `{"type":"response.interrupt.accepted","response_id":"resp_active"}`
+	const stale = `{"type":"response.interrupt.accepted","response_id":"resp_old"}`
+	for _, tc := range []struct {
+		name   string
+		mode   string
+		events []string
+	}{
+		{"ack_first", OpenAIWSIngressModeCtxPool, []string{accepted, completed}},
+		{"completion_first", OpenAIWSIngressModeCtxPool, []string{completed, accepted}},
+		{"stale_ack_after_completion", OpenAIWSIngressModeCtxPool, []string{completed, stale}},
+		{"http_bridge", OpenAIWSIngressModeHTTPBridge, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mode := tc.mode
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			cfg := passthroughLifecycleConfig()
+			cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 4
+			cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 4
+			upstream := newStagedPassthroughConn()
+			svc := newPassthroughLifecycleService(cfg, upstream)
+			pool := newOpenAIWSConnPool(cfg)
+			pool.setClientDialerForTest(&stagedPassthroughDialer{conn: &ingressDrainTestConn{upstream}})
+			defer pool.Close()
+			svc.openaiWSPool = pool
+			body, writer := io.Pipe()
+			defer func() { _ = writer.Close() }()
+			svc.httpUpstream = &contextAwareBridgeUpstream{httpUpstreamRecorder: httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: body}}, writer: writer}
+			account := passthroughLifecycleAccount()
+			account.Extra["openai_apikey_responses_websockets_v2_mode"] = mode
+			server, done := startPassthroughLifecycleServer(t, ctx, svc, account)
+			defer server.Close()
+			client := dialPassthroughLifecycleClient(t, server)
+			defer func() { _ = client.CloseNow() }()
+
+			sendUpstream := func(event string) {
+				t.Helper()
+				if mode == OpenAIWSIngressModeHTTPBridge {
+					_, err := io.WriteString(writer, "data: "+event+"\n\n")
+					require.NoError(t, err)
+				} else {
+					upstream.Send(event)
+				}
+			}
+			if mode == OpenAIWSIngressModeCtxPool {
+				requirePassthroughUpstreamWrite(t, upstream, time.Second)
+			}
+			sendUpstream(created)
+			sendUpstream(`{"type":"response.output_text.delta","response_id":"resp_active","delta":"hello"}`)
+			frame, err := readPassthroughLifecycleFrame(t, client, time.Second)
+			require.NoError(t, err)
+			require.Contains(t, string(frame), "response.created")
+			frame, err = readPassthroughLifecycleFrame(t, client, time.Second)
+			require.NoError(t, err)
+			require.Contains(t, string(frame), "response.output_text.delta")
+			require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(interrupt)))
+			if mode == OpenAIWSIngressModeCtxPool {
+				require.JSONEq(t, interrupt, string(requirePassthroughUpstreamWrite(t, upstream, time.Second)))
+				for _, event := range tc.events {
+					upstream.Send(event)
+					frame, err := readPassthroughLifecycleFrame(t, client, time.Second)
+					require.NoError(t, err)
+					require.JSONEq(t, event, string(frame))
+				}
+				if tc.events[1] == stale {
+					select {
+					case proxyErr := <-done:
+						var closeErr *OpenAIWSClientCloseError
+						require.ErrorAs(t, proxyErr, &closeErr)
+						require.Equal(t, coderws.StatusTryAgainLater, closeErr.StatusCode())
+					case <-ctx.Done():
+						t.Fatal("mismatched acknowledgement did not retire the session")
+					}
+				} else {
+					require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5","input":"next"}`)))
+					require.Contains(t, string(requirePassthroughUpstreamWrite(t, upstream, time.Second)), `"type":"response.create"`)
+				}
+				return
+			}
+			sendUpstream(completed)
+			frame, err = readPassthroughLifecycleFrame(t, client, time.Second)
+			require.NoError(t, err)
+			require.Contains(t, string(frame), "response.completed")
+			frame, err = readPassthroughLifecycleFrame(t, client, time.Second)
+			require.NoError(t, err)
+			require.JSONEq(t, accepted, string(frame))
+			select {
+			case proxyErr := <-done:
+				t.Fatalf("bridge closed after acknowledging an interrupt: %v", proxyErr)
+			default:
+			}
+		})
+	}
+}
+
 func TestOpenAIWSProxyPeerCloseCodesDrainCleanly(t *testing.T) {
 	for _, mode := range []string{OpenAIWSIngressModeCtxPool, OpenAIWSIngressModeHTTPBridge, OpenAIWSIngressModePassthrough} {
 		for _, code := range []coderws.StatusCode{coderws.StatusNormalClosure, coderws.StatusPolicyViolation, 4001} {

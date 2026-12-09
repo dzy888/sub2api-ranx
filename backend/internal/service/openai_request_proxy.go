@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -16,6 +18,7 @@ import (
 var errOpenAIRequestProxyUnavailable = errors.New("selected OpenAI request proxies are unavailable")
 
 type openAIRequestProxyContextKey struct{}
+type openAIRequestProxySessionKey struct{}
 
 const openAIRequestProxyOpsKey = "openai_request_proxy_ops_route"
 
@@ -165,7 +168,15 @@ func (s *OpenAIGatewayService) beginOpenAIRequestProxy(ctx context.Context, c *g
 		}
 		return ctx, noop, writeOpenAIRequestProxyError(c, "openai_proxy_unavailable", "Selected proxy scope does not match the account")
 	}
-	lease, err := mihomo.AcquireBPSStaticRequestLease(ctx, account.ID, account.OpenAIRequestProxyIDs())
+	scope, _ := ctx.Value(openAIRequestProxySessionKey{}).(string)
+	ids := account.OpenAIRequestProxyIDs()
+	var lease *mihomo.BPSLease
+	var err error
+	if scope != "" && account.requestProxySessionAffinityEnabled() {
+		lease, err = mihomo.AcquireBPSStaticSessionRequestLease(ctx, scope, account.ID, ids)
+	} else {
+		lease, err = mihomo.AcquireBPSStaticRequestLease(ctx, account.ID, ids)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx, noop, ctx.Err()
@@ -179,6 +190,40 @@ func (s *OpenAIGatewayService) beginOpenAIRequestProxy(ctx context.Context, c *g
 	release := route.finish
 	stop := context.AfterFunc(ctx, release)
 	return context.WithValue(ctx, openAIRequestProxyContextKey{}, route), func() { stop(); release() }, nil
+}
+
+func (a *Account) requestProxySessionAffinityEnabled() bool {
+	return a.OpenAIRequestProxySessionAffinityEnabled()
+}
+
+// Capture the declared identity before request transformations. When clients omit
+// one, reuse the stable-prefix seed already used by account scheduling.
+func withOpenAIRequestProxySession(ctx context.Context, c *gin.Context, account *Account, body []byte) context.Context {
+	if !account.requestProxySessionAffinityEnabled() {
+		return ctx
+	}
+	apiKeyID := getAPIKeyIDFromContext(c)
+	if apiKeyID <= 0 {
+		return ctx
+	}
+	identity := resolveOpenAIClientSessionIdentity(c, body)
+	var value string
+	switch identity.metadata.Status {
+	case OpenAIClientSessionIdentityResolved:
+		value = identity.identity.value
+	case OpenAIClientSessionIdentityMissing:
+		value = sanitizeSessionID(explicitOpenAISessionID(c, body))
+		if value == "" {
+			if seed := deriveOpenAIAnchoredContentSessionSeed(body); seed != "" {
+				value = "content:" + seed
+			}
+		}
+	}
+	if value == "" {
+		return ctx
+	}
+	scope := fmt.Sprintf("%d:%x", apiKeyID, sha256.Sum256([]byte(value)))
+	return context.WithValue(ctx, openAIRequestProxySessionKey{}, scope)
 }
 
 func writeOpenAIRequestProxyError(c *gin.Context, code, message string) error {

@@ -26,6 +26,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
+	"github.com/Wei-Shaw/sub2api/internal/requestcapture"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -372,6 +373,7 @@ func (h *OpenAIGatewayHandler) admitOpenAIWSTurnForPricing(
 	apiKey *service.APIKey,
 	account *service.Account,
 	accountConcurrency int,
+	sessionHash string,
 	turn int,
 	reqLog *zap.Logger,
 	turnPricing *openAIWSTurnPricing,
@@ -395,6 +397,32 @@ func (h *OpenAIGatewayHandler) admitOpenAIWSTurnForPricing(
 			userRelease()
 		}
 		return nil, nil, service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is busy, please retry later", nil)
+	}
+	// 会话级闸门：与 HTTP 同一套上游会话配额，WS 长连接不能绕过。
+	sessionRelease, sessionAdmitted := h.tryAcquireOpenAISessionSlot(c, ctx, account, sessionHash)
+	if !sessionAdmitted {
+		if accountRelease != nil {
+			accountRelease()
+		}
+		if userRelease != nil {
+			userRelease()
+		}
+		if reqLog != nil {
+			reqLog.Warn("openai.websocket_turn_session_slot_unavailable",
+				zap.Int("turn", turn),
+				zap.Int64("account_id", account.ID),
+				zap.String("session_hash", sessionHash),
+				zap.Int("limit", account.OpenAISessionMaxConcurrency()),
+			)
+		}
+		return nil, nil, service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "too many concurrent requests for this session, please retry later", nil)
+	}
+	if sessionRelease != nil {
+		// 注意：这里必须调用 combineSlotReleases 保存原始账号释放函数。
+		// 若在闭包里引用被重新赋值的 accountRelease，会在 sync.Once.Do 内部
+		// 递归调用自己——Once 的互斥锁不可重入，释放直接死锁，账号槽位与心跳
+		// 都停不下来，表现为该账号并发数一直挂着不降。
+		accountRelease = combineSlotReleases(accountRelease, sessionRelease)
 	}
 	// 复核既有账务/权限策略；全部准入完成后才冻结本轮定价（计划 6.2.1）：
 	// 排队时间不得按排队前时刻计价，同一逻辑 turn 的换号重试不再进入这里。
@@ -795,6 +823,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	}
 	service.PreserveOpenAIWSHandshakeClientSource(c, body)
 	setOpsRequestContext(c, "", false)
+	c.Request = requestcapture.BeginCacheDiagnostic(c.Request, apiKey.ID, body)
 	sessionHashBody := body
 	body, ok = h.normalizeOpenAIResponsesCompactRequest(c, reqLog, body)
 	if !ok {
@@ -2500,7 +2529,15 @@ func resolveOpenAIMessagesMetadataSession(c *gin.Context, sessionHash, promptCac
 	// session_id，否则会改变现有 Messages→Codex 缓存滚动语义。
 	if promptCacheKey == "" {
 		if claudeSessionID := service.ClaudeCodeSessionIDFromHeader(c); claudeSessionID != "" {
-			return service.DeriveSessionHashFromSeed(claudeSessionID), promptCacheKey
+			return service.DeriveSessionHashFromSeedWithContext(c, claudeSessionID), promptCacheKey
+		}
+		// Recognized Claude Code metadata carries the same explicit session as
+		// the header. It must outrank a content-derived hash after compaction or
+		// tool changes. An opaque user_id alone is not a conversation identity.
+		if metadata := service.ParseMetadataUserID(gjson.GetBytes(body, "metadata.user_id").String()); metadata != nil {
+			if sessionID := strings.TrimSpace(metadata.SessionID); sessionID != "" {
+				return service.DeriveSessionHashFromSeedWithContext(c, sessionID), promptCacheKey
+			}
 		}
 	}
 	if sessionHash != "" {
@@ -2508,7 +2545,7 @@ func resolveOpenAIMessagesMetadataSession(c *gin.Context, sessionHash, promptCac
 	}
 	if userID := strings.TrimSpace(gjson.GetBytes(body, "metadata.user_id").String()); userID != "" {
 		seed := reqModel + "-" + userID
-		sessionHash = service.DeriveSessionHashFromSeed(seed)
+		sessionHash = service.DeriveSessionHashFromSeedWithContext(c, seed)
 	}
 	return sessionHash, promptCacheKey
 }
@@ -3309,7 +3346,12 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 		return nil, openAISlotAcquireFailed
 	}
 	account := selection.Account
-	if selection.Acquired {
+	// accountRelease 汇总三条成功准入路径（调度器已抢槽 / 快速抢槽 / 排队抢槽）的
+	// 账号槽位释放函数。三条路径都必须再叠一层会话闸门：上游按 session 计量配额，
+	// 只在排队路径挂闸门会让账号有空闲槽时（绝大多数请求）完全绕过单会话上限。
+	var accountRelease func()
+	switch {
+	case selection.Acquired:
 		latest, vetoed, reason := h.gatewayService.ProfitControlVetoLatest(ctx, account)
 		if vetoed {
 			if selection.ReleaseFunc != nil {
@@ -3330,104 +3372,220 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 				reqLog.Warn("openai.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 			}
 		}
-		return wrapReleaseOnDone(ctx, selection.ReleaseFunc), openAISlotAcquireOK
-	}
-	if selection.WaitPlan == nil {
+		accountRelease = selection.ReleaseFunc
+
+	case selection.WaitPlan == nil:
 		markOpsRoutingCapacityLimited(c)
 		writeError(http.StatusServiceUnavailable, "api_error", "", "No available accounts")
 		return nil, openAISlotAcquireFailed
-	}
 
-	fastReleaseFunc, fastAcquired, err := h.concurrencyHelper.TryAcquireAccountSlot(
-		ctx,
-		account.ID,
-		selection.WaitPlan.MaxConcurrency,
-	)
-	if err != nil {
-		reqLog.Warn("openai.account_slot_quick_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-		status, errType, code, message := concurrencyErrorResponse(err, "account")
-		writeError(status, errType, code, message)
-		return nil, openAISlotAcquireFailed
-	}
-	if fastAcquired {
-		// 分组利润控制：快速抢槽成功后终检。选号与抢槽之间账号
-		// 倍率可能刷新，越线则释放槽位交由调用方排除重选，不绑定粘连。
+	default:
+		fastReleaseFunc, fastAcquired, err := h.concurrencyHelper.TryAcquireAccountSlot(
+			ctx,
+			account.ID,
+			selection.WaitPlan.MaxConcurrency,
+		)
+		if err != nil {
+			reqLog.Warn("openai.account_slot_quick_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+			status, errType, code, message := concurrencyErrorResponse(err, "account")
+			writeError(status, errType, code, message)
+			return nil, openAISlotAcquireFailed
+		}
+		if fastAcquired {
+			// 分组利润控制：快速抢槽成功后终检。选号与抢槽之间账号
+			// 倍率可能刷新，越线则释放槽位交由调用方排除重选，不绑定粘连。
+			latest, vetoed, reason := h.gatewayService.ProfitControlVetoLatest(ctx, account)
+			if vetoed {
+				if fastReleaseFunc != nil {
+					fastReleaseFunc()
+				}
+				reqLog.Debug("openai.account_slot_profit_vetoed", zap.Int64("account_id", account.ID), zap.String("reason", reason))
+				return nil, openAISlotAcquireProfitVetoed
+			}
+			account = latest
+			selection.Account = latest
+			if !checkLatency(fastReleaseFunc) {
+				return nil, openAISlotAcquireFailed
+			}
+			if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, groupID, sessionHash, account.ID); err != nil {
+				reqLog.Warn("openai.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+			}
+			accountRelease = fastReleaseFunc
+			break
+		}
+
+		canWait, waitErr := h.concurrencyHelper.IncrementAccountWaitCount(ctx, account.ID, selection.WaitPlan.MaxWaiting)
+		if waitErr != nil {
+			reqLog.Warn("openai.account_wait_counter_increment_failed", zap.Int64("account_id", account.ID), zap.Error(waitErr))
+		} else if !canWait {
+			reqLog.Info("openai.account_wait_queue_full",
+				zap.Int64("account_id", account.ID),
+				zap.Int("max_waiting", selection.WaitPlan.MaxWaiting),
+			)
+			writeError(http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode, "Too many pending requests, please retry later")
+			return nil, openAISlotAcquireFailed
+		}
+
+		accountWaitCounted := waitErr == nil && canWait
+		releaseWait := func() {
+			if accountWaitCounted {
+				h.concurrencyHelper.DecrementAccountWaitCount(ctx, account.ID)
+				accountWaitCounted = false
+			}
+		}
+		defer releaseWait()
+
+		accountReleaseFunc, err := h.concurrencyHelper.AcquireAccountSlotWithWaitTimeout(
+			c,
+			account.ID,
+			selection.WaitPlan.MaxConcurrency,
+			selection.WaitPlan.Timeout,
+			reqStream,
+			streamStarted,
+		)
+		if err != nil {
+			reqLog.Warn("openai.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+			status, errType, code, message := concurrencyErrorResponse(err, "account")
+			writeError(status, errType, code, message)
+			return nil, openAISlotAcquireFailed
+		}
+
+		// Slot acquired: no longer waiting in queue.
+		releaseWait()
+		// 分组利润控制：WaitPlan 排队成功后终检。排队期间账号倍率
+		// 可能上调，越线则释放槽位交由调用方排除重选，不绑定粘连。
 		latest, vetoed, reason := h.gatewayService.ProfitControlVetoLatest(ctx, account)
 		if vetoed {
-			if fastReleaseFunc != nil {
-				fastReleaseFunc()
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
 			}
 			reqLog.Debug("openai.account_slot_profit_vetoed", zap.Int64("account_id", account.ID), zap.String("reason", reason))
 			return nil, openAISlotAcquireProfitVetoed
 		}
 		account = latest
 		selection.Account = latest
-		if !checkLatency(fastReleaseFunc) {
+		if !checkLatency(accountReleaseFunc) {
 			return nil, openAISlotAcquireFailed
 		}
 		if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, groupID, sessionHash, account.ID); err != nil {
 			reqLog.Warn("openai.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 		}
-		return wrapReleaseOnDone(ctx, fastReleaseFunc), openAISlotAcquireOK
+		accountRelease = accountReleaseFunc
 	}
 
-	canWait, waitErr := h.concurrencyHelper.IncrementAccountWaitCount(ctx, account.ID, selection.WaitPlan.MaxWaiting)
-	if waitErr != nil {
-		reqLog.Warn("openai.account_wait_counter_increment_failed", zap.Int64("account_id", account.ID), zap.Error(waitErr))
-	} else if !canWait {
-		reqLog.Info("openai.account_wait_queue_full",
-			zap.Int64("account_id", account.ID),
-			zap.Int("max_waiting", selection.WaitPlan.MaxWaiting),
+	// 会话级并发闸门：上游按 session 计 route_rate_limit_exceeded，
+	// 收敛成少量会话后必须把单会话并发压在配额内。账号槽位先拿，再排会话槽位，
+	// 排队请求不会额外占用别的会话额度。
+	sessionRelease, sessionErr := h.acquireOpenAISessionSlot(c, account, sessionHash, reqStream, streamStarted, reqLog, writeError)
+	if sessionErr != nil {
+		if accountRelease != nil {
+			accountRelease()
+		}
+		return nil, openAISlotAcquireFailed
+	}
+	release := combineSlotReleases(accountRelease, sessionRelease)
+	return wrapReleaseOnDone(ctx, release), openAISlotAcquireOK
+}
+
+// acquireOpenAISessionSlot 在配置了单会话上限时排队获取会话槽位。
+// 未配置或没有会话身份时返回 (nil, nil)，调用方沿用账号槽位。
+//
+// 单会话并发上限与出口选择无关：单代理和多出口账号共用同一条上游会话配额，
+// 因此这里不看代理模式，只看账号是否配置了上限。
+func (h *OpenAIGatewayHandler) acquireOpenAISessionSlot(c *gin.Context, account *service.Account, sessionHash string, isStream bool, streamStarted *bool, reqLog *zap.Logger, writeError openAISlotErrorWriter) (func(), error) {
+	if account == nil {
+		return nil, nil
+	}
+	// 指纹解析在 Forward 里完成，会话池哈希必须在准入阶段先落在 gin context。
+	service.StageOpenAIUpstreamSessionPool(c, sessionHash)
+	limit := account.OpenAISessionMaxConcurrency()
+	if limit <= 0 || strings.TrimSpace(sessionHash) == "" {
+		return nil, nil
+	}
+	scope := service.OpenAIUpstreamSessionScope(account, sessionHash)
+	pooled := scope != sessionHash
+	release := func() {}
+	var err error
+	var usedScope string
+	if pooled {
+		// 会话池下每个 scope 就是一个固定的上游会话；溢出到别的会话会让出站
+		// session_id 与闸门计数错位，所以只在本会话排队。
+		release, err = h.concurrencyHelper.AcquireSessionSlotWaitTimeout(
+			c, account.ID, scope, limit, h.openAISessionWaitTimeout(), isStream, streamStarted,
 		)
-		writeError(http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode, "Too many pending requests, please retry later")
-		return nil, openAISlotAcquireFailed
-	}
-
-	accountWaitCounted := waitErr == nil && canWait
-	releaseWait := func() {
-		if accountWaitCounted {
-			h.concurrencyHelper.DecrementAccountWaitCount(ctx, account.ID)
-			accountWaitCounted = false
+	} else {
+		// 本会话满时溢出到同账号的其它空闲会话：否则并发会卡在热点会话上排队，
+		// 而账号里其它会话是空的（上游按会话计配额，空会话不去用就是浪费）。
+		var overflowErr error
+		release, usedScope, overflowErr = h.concurrencyHelper.AcquireSessionSlotWithOverflowWaitTimeout(
+			c, account.ID, scope, limit, h.openAISessionWaitTimeout(), isStream, streamStarted,
+		)
+		err = overflowErr
+		if usedScope != "" && usedScope != scope {
+			reqLog.Debug("openai.session_slot_overflowed",
+				zap.Int64("account_id", account.ID),
+				zap.String("requested_scope", scope),
+				zap.String("used_scope", usedScope),
+			)
 		}
 	}
-	defer releaseWait()
-
-	accountReleaseFunc, err := h.concurrencyHelper.AcquireAccountSlotWithWaitTimeout(
-		c,
-		account.ID,
-		selection.WaitPlan.MaxConcurrency,
-		selection.WaitPlan.Timeout,
-		reqStream,
-		streamStarted,
-	)
 	if err != nil {
-		reqLog.Warn("openai.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-		status, errType, code, message := concurrencyErrorResponse(err, "account")
-		writeError(status, errType, code, message)
-		return nil, openAISlotAcquireFailed
-	}
-
-	// Slot acquired: no longer waiting in queue.
-	releaseWait()
-	// 分组利润控制：WaitPlan 排队成功后终检。排队期间账号倍率
-	// 可能上调，越线则释放槽位交由调用方排除重选，不绑定粘连。
-	latest, vetoed, reason := h.gatewayService.ProfitControlVetoLatest(ctx, account)
-	if vetoed {
-		if accountReleaseFunc != nil {
-			accountReleaseFunc()
+		var concurrencyErr *ConcurrencyError
+		status, errType, code, message := concurrencyErrorResponse(err, "session")
+		if errors.As(err, &concurrencyErr) && concurrencyErr.IsTimeout {
+			reqLog.Warn("openai.session_slot_acquire_timeout",
+				zap.Int64("account_id", account.ID), zap.Int("limit", limit))
 		}
-		reqLog.Debug("openai.account_slot_profit_vetoed", zap.Int64("account_id", account.ID), zap.String("reason", reason))
-		return nil, openAISlotAcquireProfitVetoed
+		writeError(status, errType, code, message)
+		return nil, err
 	}
-	account = latest
-	selection.Account = latest
-	if !checkLatency(accountReleaseFunc) {
-		return nil, openAISlotAcquireFailed
+	return release, nil
+}
+
+// tryAcquireOpenAISessionSlot 是 WS 路径的会话闸门：WS 准入没有排队语义
+// （账号槽满即关闭连接），因此只在有空闲会话槽时成功。
+//
+// 返回 (release, admitted)：
+//   - 未配置单会话上限或无会话身份时 (nil, true)——不限流，放行
+//   - 抢到会话槽 (release, true)
+//   - 会话已满 (nil, false)
+//
+// 不能用一个 nil 同时表达「不限」和「已满」，否则 limit=0 的账号会被误判为满。
+//
+// 与 HTTP 路径同一条上游会话配额：账号配置了单会话上限就必须生效，
+// 否则一条 WS 长连接池可以无限展开同一会话的并发 turn。
+func (h *OpenAIGatewayHandler) tryAcquireOpenAISessionSlot(c *gin.Context, ctx context.Context, account *service.Account, sessionHash string) (func(), bool) {
+	if account == nil {
+		return nil, true
 	}
-	if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, groupID, sessionHash, account.ID); err != nil {
-		reqLog.Warn("openai.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+	// 与 HTTP 路径一致：准入阶段先暂存会话池哈希，供后续指纹解析使用。
+	service.StageOpenAIUpstreamSessionPool(c, sessionHash)
+	if h == nil || h.concurrencyHelper == nil || h.concurrencyHelper.concurrencyService == nil {
+		return nil, true
 	}
-	return wrapReleaseOnDone(ctx, accountReleaseFunc), openAISlotAcquireOK
+	limit := account.OpenAISessionMaxConcurrency()
+	if limit <= 0 || strings.TrimSpace(sessionHash) == "" {
+		return nil, true
+	}
+	scope := service.OpenAIUpstreamSessionScope(account, sessionHash)
+	result, err := h.concurrencyHelper.concurrencyService.AcquireSessionSlot(ctx, account.ID, scope, limit)
+	if err != nil || result == nil {
+		// 会话槽位查询失败时按放行处理：会话闸门是保护性限流，
+		// 不应让 Redis 抖动放大成连接失败（账号槽位仍然是硬约束）。
+		return nil, true
+	}
+	if !result.Acquired {
+		return nil, false
+	}
+	return result.ReleaseFunc, true
+}
+
+// openAISessionWaitTimeout 复用调度配置的会话排队超时，缺省 120s。
+func (h *OpenAIGatewayHandler) openAISessionWaitTimeout() time.Duration {
+	if h.cfg != nil && h.cfg.Gateway.Scheduling.StickySessionWaitTimeout > 0 {
+		return h.cfg.Gateway.Scheduling.StickySessionWaitTimeout
+	}
+	return 120 * time.Second
 }
 
 // ResponsesWebSocket handles OpenAI Responses API WebSocket ingress endpoint
@@ -4216,6 +4374,31 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "latency scheduling temporarily unavailable; retry after 5 seconds")
 			return
 		}
+		// 会话级闸门：上游按 session 计路由配额，WS 长连接同样算同一会话并发。
+		// 拿不到会话槽位就把账号槽位还回去、排除该账号后换号。
+		sessionReleaseFunc, sessionAdmitted := h.tryAcquireOpenAISessionSlot(c, ctx, account, sessionHash)
+		if !sessionAdmitted {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			reqLog.Warn("openai.websocket_session_slot_unavailable",
+				zap.Int64("account_id", account.ID),
+				zap.String("session_hash", sessionHash),
+				zap.Int("limit", account.OpenAISessionMaxConcurrency()),
+			)
+			failedAccountIDs[account.ID] = struct{}{}
+			if switchCount >= maxAccountSwitches {
+				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "too many concurrent requests for this session, please retry later")
+				return
+			}
+			switchCount++
+			continue
+		}
+		if sessionReleaseFunc != nil {
+			// 同首轮准入：必须用 combineSlotReleases 保存原始账号释放函数，
+			// 在闭包里引用被重新赋值的 accountReleaseFunc 会递归进 sync.Once 死锁。
+			accountReleaseFunc = combineSlotReleases(accountReleaseFunc, sessionReleaseFunc)
+		}
 		// 准入完成：门并入连接 ctx，turn 级复核与 failover 重选共用。
 		ctx = admissionCtx
 		c.Request = c.Request.WithContext(service.ContextWithSelectionPriorityRequest(c.Request.Context(), selection))
@@ -4547,7 +4730,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				// 的 passthrough 还会拒绝重叠 response.create。等待 worker 只看到
 				// 本轮 BeforeRequest 生成的不可变权限。
 				turnQueueCtx := service.WithAPIKeyQueueRequestPermissions(turnBillingCtx, turnQueuePermissions)
-				userReleaseFunc, accountReleaseFunc, err := h.admitOpenAIWSTurnForPricing(turnQueueCtx, c, subject.UserID, subject.Concurrency, apiKey, account, accountMaxConcurrency, turn, reqLog, &turnPricing)
+				userReleaseFunc, accountReleaseFunc, err := h.admitOpenAIWSTurnForPricing(turnQueueCtx, c, subject.UserID, subject.Concurrency, apiKey, account, accountMaxConcurrency, sessionHash, turn, reqLog, &turnPricing)
 				if err != nil {
 					return err
 				}

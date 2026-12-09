@@ -49,8 +49,8 @@ func (r *accountPerformanceRepository) Stop() {
 	}
 }
 
-// Score billed text usage in the selected window. Quality rounds use their
-// own completion evidence; a latency sample does not establish stream success.
+// 在选定窗口内统计已计费的文本用量。质量探测独立判断请求是否完成。
+// 缓存命中率按窗口内 token 总量加权，分母包含未缓存输入、缓存读取和缓存写入。
 const performanceMetricsSQL = `
 WITH usage AS (
  SELECT account_id,
@@ -58,12 +58,14 @@ WITH usage AS (
    COUNT(*) FILTER (WHERE output_tokens >= 2 AND duration_ms > 0) AS tps_n,
    AVG(first_token_ms) FILTER (WHERE stream AND output_tokens >= 2 AND first_token_ms BETWEEN 0 AND duration_ms) AS ttft,
    COUNT(*) FILTER (WHERE stream AND output_tokens >= 2 AND first_token_ms BETWEEN 0 AND duration_ms) AS ttft_n,
-   AVG(100.0 * cache_read_tokens / NULLIF(input_tokens::numeric + cache_read_tokens + cache_creation_tokens, 0))
-     FILTER (WHERE input_tokens >= 0 AND cache_read_tokens >= 0 AND cache_creation_tokens >= 0) AS cache_percent,
+   100.0*SUM(cache_read_tokens) FILTER (WHERE input_tokens >= 0 AND cache_read_tokens >= 0 AND cache_creation_tokens >= 0)
+     / NULLIF(SUM(input_tokens::numeric + cache_read_tokens + cache_creation_tokens)
+         FILTER (WHERE input_tokens >= 0 AND cache_read_tokens >= 0 AND cache_creation_tokens >= 0), 0) AS cache_percent,
    COUNT(*) FILTER (WHERE input_tokens >= 0 AND cache_read_tokens >= 0 AND cache_creation_tokens >= 0
      AND input_tokens::numeric + cache_read_tokens + cache_creation_tokens > 0) AS cache_n
  FROM usage_logs
  WHERE account_id = ANY($1) AND created_at >= $2 AND created_at <= $3
+   AND NOT sla_excluded
    AND COALESCE(image_count, 0) = 0 AND COALESCE(image_output_tokens, 0) = 0
    AND COALESCE(billing_mode, 'token') NOT IN ('image','video')
  GROUP BY account_id

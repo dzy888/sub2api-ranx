@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -108,7 +109,7 @@ type stagedPassthroughDialer struct {
 	conn openAIWSClientConn
 }
 
-func (d *stagedPassthroughDialer) Dial(context.Context, string, http.Header, string) (openAIWSClientConn, int, http.Header, error) {
+func (d *stagedPassthroughDialer) Dial(context.Context, string, http.Header, string, *tlsfingerprint.Profile) (openAIWSClientConn, int, http.Header, error) {
 	return d.conn, http.StatusSwitchingProtocols, http.Header{}, nil
 }
 
@@ -188,6 +189,7 @@ func startPassthroughLifecycleServerWithHooks(
 		}
 		defer func() { _ = conn.CloseNow() }()
 
+		conn.SetReadLimit(ResolveOpenAIWSClientReadLimitBytes(svc.cfg))
 		msgType, firstMessage, err := ReadOpenAIWSClientMessage(
 			controlCtx,
 			conn,
@@ -1081,6 +1083,57 @@ func TestPassthroughLifecycle_PreambleAllowsPromptClientCancel(t *testing.T) {
 	case <-serverErr:
 	case <-time.After(3 * time.Second):
 		t.Fatal("passthrough cancel test did not exit")
+	}
+}
+
+func TestPassthroughLifecycle_RelaysCodexInterruptAndCompletion(t *testing.T) {
+	// Wire contract: openai/codex@3a6ecd736629753da4fe1cbb2e9d0dc4ec873c2e,
+	// codex-rs/codex-api/src/endpoint/responses_websocket.rs.
+	// This fixture checks frame delivery only. In Cancel mode, the Codex
+	// client treats an acknowledgement for a different response ID as an error.
+	const interrupt = `{"type":"response.interrupt","response_id":"resp_active","mode":"discard_partial_items"}`
+	const accepted = `{"type":"response.interrupt.accepted","response_id":"resp_active"}`
+	const stale = `{"type":"response.interrupt.accepted","response_id":"resp_old"}`
+	const completed = `{"type":"response.completed","response":{"id":"resp_active","status":"completed"}}`
+	for _, tc := range []struct {
+		name   string
+		events []string
+	}{
+		{"ack_before_completion", []string{accepted, completed}},
+		{"completion_before_ack", []string{completed, accepted}},
+		{"stale_ack_before_current_ack", []string{stale, completed, accepted}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			controlCtx, cancelControl := context.WithCancelCause(t.Context())
+			defer cancelControl(context.Canceled)
+			upstream := newStagedPassthroughConn()
+			upstream.Send(`{"type":"response.created","response":{"id":"resp_active","model":"gpt-5.1"}}`)
+			server, serverErr := startPassthroughLifecycleServer(t, controlCtx, newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream), passthroughLifecycleAccount())
+			defer server.Close()
+			client := dialPassthroughLifecycleClient(t, server)
+			defer func() { _ = client.CloseNow() }()
+			require.Equal(t, "response.create", gjson.GetBytes(requirePassthroughUpstreamWrite(t, upstream, time.Second), "type").String())
+			created, err := readPassthroughLifecycleFrame(t, client, time.Second)
+			require.NoError(t, err)
+			require.Equal(t, "resp_active", gjson.GetBytes(created, "response.id").String())
+
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(interrupt)))
+			require.JSONEq(t, interrupt, string(requirePassthroughUpstreamWrite(t, upstream, time.Second)))
+			for _, event := range tc.events {
+				upstream.Send(event)
+				frame, err := readPassthroughLifecycleFrame(t, client, time.Second)
+				require.NoError(t, err)
+				require.JSONEq(t, event, string(frame))
+			}
+			require.NoError(t, client.Close(coderws.StatusNormalClosure, "done"))
+			select {
+			case <-serverErr:
+			case <-time.After(3 * time.Second):
+				t.Fatal("passthrough interrupt test did not exit")
+			}
+		})
 	}
 }
 

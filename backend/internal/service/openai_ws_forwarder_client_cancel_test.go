@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -129,6 +130,7 @@ func (d *openAIWSClientConnCancelDialer) Dial(
 	wsURL string,
 	headers http.Header,
 	proxyURL string,
+	_ *tlsfingerprint.Profile,
 ) (openAIWSClientConn, int, http.Header, error) {
 	return d.conn, 0, nil, nil
 }

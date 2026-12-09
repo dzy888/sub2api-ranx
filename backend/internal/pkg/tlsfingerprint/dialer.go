@@ -512,3 +512,60 @@ func toUint8s(vals []uint16) []uint8 {
 	}
 	return out
 }
+
+// RustlsProfile 按 Codex CLI 实际使用的 TLS 栈复刻 ClientHello：
+//
+//	rustls 0.23.46（default-features=false, features=[aws_lc_rs,std]）
+//	+ reqwest/hyper-rustls 打开的 tls12、h2
+//	+ aws-lc-rs 默认 crypto provider（codex-utils-rustls-provider 安装）
+//
+// 取值依据（rustls v/0.23.46 源码）：
+//   - crypto/aws_lc_rs/mod.rs DEFAULT_CIPHER_SUITES：3 个 TLS1.3 + 6 个 TLS1.2
+//   - DEFAULT_KX_GROUPS：X25519、P-256、P-384、X25519MLKEM768（未开
+//     prefer-post-quantum，PQ 混合组排在最后且不参与 key share）
+//   - SUPPORTED_SIG_ALGS.mapping：P384-SHA384、P256-SHA256、P521-SHA512、
+//     Ed25519、RSA-PSS(SHA512/384/256)、RSA-PKCS1(SHA512/384/256)、ML-DSA 44/65/87
+//   - client/hs.rs 扩展顺序：SNI、status_request(OCSP)、supported_groups、
+//     ec_point_formats、signature_algorithms、ALPN、extended_master_secret、
+//     supported_versions、psk_key_exchange_modes、key_share；不发 SCT / ECH /
+//     GREASE / renegotiation_info / session_ticket（reqwest 未启用会话恢复）
+//   - 版本 TLS1.3 + TLS1.2；requests 体 ALPN 由 reqwest http2 特性给出 h2 + http/1.1
+func RustlsProfile() *Profile {
+	return &Profile{
+		Name: "rustls 0.23 aws-lc-rs (Codex CLI)",
+		CipherSuites: []uint16{
+			0x1302, // TLS_AES_256_GCM_SHA384
+			0x1301, // TLS_AES_128_GCM_SHA256
+			0x1303, // TLS_CHACHA20_POLY1305_SHA256
+			0xc02c, // TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+			0xc02b, // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+			0xcca9, // TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+			0xc030, // TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+			0xc02f, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+			0xcca8, // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+		},
+		Curves:              []uint16{0x001d, 0x0017, 0x0018, 0x11ec},
+		PointFormats:        []uint16{0},
+		SignatureAlgorithms: []uint16{0x0503, 0x0403, 0x0603, 0x0807, 0x0806, 0x0805, 0x0804, 0x0601, 0x0501, 0x0401, 0x0904, 0x0905, 0x0906},
+		ALPNProtocols:       []string{"h2", "http/1.1"},
+		SupportedVersions:   []uint16{utls.VersionTLS13, utls.VersionTLS12},
+		// rustls 只给首个组（X25519）发 key share，遇到不支持 PQ 的 uTLS HRR 会失败；
+		// 同时发 X25519MLKEM768 的 share 可避免 HRR，且 JA3/JA4 只统计扩展与组列表，
+		// 多一个 share 不影响指纹哈希。
+		KeyShareGroups: []uint16{0x001d, 0x11ec},
+		PSKModes:       []uint16{uint16(utls.PskModeDHE)},
+		Extensions: []uint16{
+			0,  // server_name
+			5,  // status_request (OCSP)
+			10, // supported_groups
+			11, // ec_point_formats
+			13, // signature_algorithms
+			16, // alpn
+			23, // extended_master_secret
+			43, // supported_versions
+			45, // psk_key_exchange_modes
+			51, // key_share
+		},
+		EnableGREASE: false,
+	}
+}

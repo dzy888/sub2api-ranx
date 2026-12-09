@@ -144,19 +144,19 @@ func TestRunCheckForModel_StreamProbe_RejectsUnsuccessfulStreams(t *testing.T) {
 				"data: {malformed}\n\n",
 		},
 		{
-			name: "responses failed after correct text",
+			name:    "responses failed after correct text",
 			apiMode: MonitorAPIModeResponses,
 			stream: "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"{{ANSWER}}\"}\n\n" +
 				"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\"},\"error\":{\"message\":\"private upstream detail\"}}\n\n",
 		},
 		{
-			name: "responses incomplete after correct text",
+			name:    "responses incomplete after correct text",
 			apiMode: MonitorAPIModeResponses,
 			stream: "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"{{ANSWER}}\"}\n\n" +
 				"event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\"}}\n\n",
 		},
 		{
-			name: "oversized stream",
+			name:   "oversized stream",
 			stream: "data: {\"choices\":[{\"delta\":{\"content\":\"{{ANSWER}}\"}}]}\n\n" + strings.Repeat(": padding\n", monitorResponseMaxBytes/8),
 		},
 	}

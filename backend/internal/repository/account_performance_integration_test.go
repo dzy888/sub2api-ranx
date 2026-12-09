@@ -4,7 +4,6 @@ package repository
 
 import (
 	"context"
-
 	"fmt"
 	"testing"
 	"time"
@@ -14,15 +13,110 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Uses only the harness's migrated disposable PostgreSQL container. testEntTx
-// rolls back accounts, usage, traces and probes together, even on assertion failure.
-func TestAccountPerformanceHasNoVerifiedTimingSamples(t *testing.T) {
+func TestAccountPerformancePostgresBilledTextWindow(t *testing.T) {
 	ctx := context.Background()
 	tx := testEntTx(t)
-	account := mustCreateAccount(t, tx.Client(), &service.Account{Name: "retired-traces", Platform: service.PlatformOpenAI})
-	metrics, err := readAccountPerformance(ctx, tx, []int64{account.ID}, time.Now())
+	client := tx.Client()
+	suffix := uuid.NewString()
+	user := mustCreateUser(t, client, &service.User{Email: "performance-" + suffix + "@test.invalid"})
+	key := mustCreateApiKey(t, client, &service.APIKey{UserID: user.ID, Key: "performance-" + suffix, Name: "synthetic"})
+	account := mustCreateAccount(t, client, &service.Account{Name: "performance-" + suffix, Platform: service.PlatformOpenAI})
+	empty := mustCreateAccount(t, client, &service.Account{Name: "performance-empty-" + suffix, Platform: service.PlatformOpenAI})
+	usage := newUsageLogRepositoryWithSQL(client, tx)
+	now := time.Now().UTC().Truncate(time.Second)
+	since := now.Add(-60 * time.Minute)
+
+	type sample struct {
+		name          string
+		at            time.Time
+		input, read   int
+		write, output int
+		duration      int
+		ttft          int
+		stream        bool
+		imageCount    int
+		slaExcluded   bool
+	}
+	add := func(s sample) {
+		t.Helper()
+		billingMode := "token"
+		inserted, err := usage.Create(ctx, &service.UsageLog{
+			UserID: user.ID, APIKeyID: key.ID, AccountID: account.ID,
+			RequestID: suffix + "-" + s.name, Model: "synthetic-performance",
+			InputTokens: s.input, CacheReadTokens: s.read, CacheCreationTokens: s.write,
+			OutputTokens: s.output, DurationMs: &s.duration, FirstTokenMs: &s.ttft,
+			Stream: s.stream, RateMultiplier: 1, BillingMode: &billingMode, CreatedAt: s.at,
+			ImageCount: s.imageCount, SLAExcluded: s.slaExcluded,
+		})
+		require.NoError(t, err)
+		require.True(t, inserted)
+	}
+	for _, s := range []sample{
+		{name: "inclusive-start", at: since, input: 25, read: 50, write: 25, output: 100, duration: 2000, ttft: 500, stream: true},
+		{name: "recent-stream", at: now.Add(-4 * time.Minute), input: 100, read: 900, output: 400, duration: 4000, ttft: 1500, stream: true},
+		{name: "inclusive-end", at: now, input: 100, output: 60, duration: 2000, ttft: 500},
+		{name: "before-window", at: since.Add(-time.Microsecond), read: 999, output: 999, duration: 1000, stream: true},
+		{name: "after-window", at: now.Add(time.Microsecond), read: 999, output: 999, duration: 1000, stream: true},
+		{name: "image", at: now, read: 999, output: 999, duration: 1000, imageCount: 1},
+		{name: "sla-excluded", at: now, read: 999, output: 999, duration: 1000, slaExcluded: true},
+		{name: "zero-prompt", at: now},
+		{name: "negative-input", at: now, input: -1, read: 10},
+		{name: "negative-read", at: now, input: 10, read: -1},
+		{name: "negative-write", at: now, input: 10, read: 10, write: -1},
+	} {
+		add(s)
+	}
+
+	metrics, err := readAccountPerformance(ctx, tx, []int64{account.ID, empty.ID}, now)
 	require.NoError(t, err)
-	require.Nil(t, metrics[account.ID].AvgCachePercent)
+	got := metrics[account.ID]
+	require.Equal(t, 3, got.CacheSamples)
+	require.NotNil(t, got.AvgCachePercent)
+	require.InDelta(t, 950.0/1200*100, *got.AvgCachePercent, 0.00001)
+	require.Equal(t, 3, got.TPSSamples)
+	require.Equal(t, 2, got.TTFTSamples)
+	require.NotNil(t, got.AvgTPS)
+	require.NotNil(t, got.AvgTTFTMs)
+	require.InDelta(t, (50.0+100+30)/3, *got.AvgTPS, 0.00001)
+	require.InDelta(t, 1000, *got.AvgTTFTMs, 0.00001)
+	require.Nil(t, got.DegradationPercent)
+	require.Zero(t, got.QualitySamples)
+	require.Equal(t, since, got.WindowStart)
+	require.Equal(t, now, got.WindowEnd)
+	missing := metrics[empty.ID]
+	require.Nil(t, missing.AvgCachePercent)
+	require.Zero(t, missing.CacheSamples)
+	require.Nil(t, missing.AvgTPS)
+	require.Nil(t, missing.AvgTTFTMs)
+	require.Nil(t, missing.DegradationPercent)
+
+	for _, model := range []string{"synthetic-performance", "other-public-model"} {
+		signals, readErr := usage.ReadPrioritySchedulingSignals(ctx, service.PrioritySchedulingQuery{AccountIDs: []int64{account.ID, empty.ID}, Model: model, UsageSince: now.Add(-15 * time.Minute), UsageUntil: now})
+		require.NoError(t, readErr)
+		for id, expected := range metrics {
+			require.NotNil(t, signals[id].Performance)
+			require.Equal(t, expected, *signals[id].Performance)
+		}
+	}
+
+	_, err = tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES($1,'15') ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`, service.SettingKeyAccountPerformanceWindowMinutes)
+	require.NoError(t, err)
+	metrics, err = readAccountPerformance(ctx, tx, []int64{account.ID}, now)
+	require.NoError(t, err)
+	got = metrics[account.ID]
+	require.Equal(t, now.Add(-15*time.Minute), got.WindowStart)
+	require.Equal(t, 2, got.TPSSamples)
+	require.Equal(t, 1, got.TTFTSamples)
+	require.InDelta(t, 65, *got.AvgTPS, 0.00001)
+	require.InDelta(t, 1500, *got.AvgTTFTMs, 0.00001)
+	require.Equal(t, 2, got.CacheSamples)
+	require.InDelta(t, 900.0/1100*100, *got.AvgCachePercent, 0.00001)
+
+	add(sample{name: "all-cache", at: now, read: 200})
+	metrics, err = readAccountPerformance(ctx, tx, []int64{account.ID}, now)
+	require.NoError(t, err)
+	require.Equal(t, 3, metrics[account.ID].CacheSamples)
+	require.InDelta(t, 1100.0/1300*100, *metrics[account.ID].AvgCachePercent, 0.00001)
 }
 
 func TestAccountPerformancePostgresCompletedQualityProbeRounds(t *testing.T) {

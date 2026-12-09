@@ -17,9 +17,14 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
+	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
+
+// A value is present even when the current WS frame supplies no state.
+type openAIWSHTTPBridgeTurnStateKey struct{}
 
 const (
 	openAIWSClientReadLimitBytesDefault     int64 = 64 * 1024 * 1024
@@ -549,7 +554,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	grokCacheIdentity string,
 	turn int,
 	writeClientMessage func([]byte) error,
-) (*OpenAIForwardResult, error) {
+) (result *OpenAIForwardResult, turnErr error) {
 	if s == nil {
 		return nil, errors.New("service is nil")
 	}
@@ -581,6 +586,13 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	body, err := prepareOpenAIWSHTTPBridgeSessionBody(account, payload, statefulSession || preserveAgentPrevious || preserveStoredPrevious)
 	if err != nil {
 		return nil, fmt.Errorf("prepare http bridge body: %w", err)
+	}
+	_, translateTurnState := ctx.Value(openAIWSHTTPBridgeTurnStateKey{}).(string)
+	if translateTurnState && gjson.GetBytes(body, "client_metadata."+openAIWSTurnStateHeader).Exists() {
+		body, err = sjson.DeleteBytes(body, "client_metadata."+openAIWSTurnStateHeader)
+		if err != nil {
+			return nil, fmt.Errorf("remove websocket turn state from HTTP body: %w", err)
+		}
 	}
 	// Codex fingerprint convergence, same as Forward / forwardOpenAIPassthrough. Builders only read
 	// staged IDs; without staging, the bridge sends no account-level session_id, so clients without
@@ -713,6 +725,51 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 
 	upstreamCtx, startDrain, releaseUpstreamCtx := openAIWSDrainContext(ctx)
 	defer releaseUpstreamCtx()
+	var interruptResponseID string
+	var interrupted bool
+	var completedUsageObserved bool
+	reader := openAIWSIngressReaderFromContext(c)
+	if reader != nil && account.Platform == PlatformOpenAI {
+		reader.bridgeInterruptMu.Lock()
+		reader.bridgeInterrupt = func(frame openAIWSClientRead) bool {
+			if frame.messageType != coderws.MessageText || !openAIWSBridgeInterruptMatches(frame.payload, interruptResponseID) {
+				return false
+			}
+			interrupted = true
+			startDrain()
+			return true
+		}
+		reader.bridgeInterruptMu.Unlock()
+		defer func() {
+			reader.bridgeInterruptMu.Lock()
+			reader.bridgeInterrupt = nil
+			reader.bridgeInterruptMu.Unlock()
+			if !interrupted || ctx.Err() != nil || reader.disconnected() {
+				return
+			}
+			if turnErr != nil && !errors.Is(turnErr, errOpenAIWSUsageDrainExpired) {
+				return
+			}
+			// The SSE body is closed before this defer runs. The bridge owns this
+			// acknowledgement and never attributes it to the HTTP provider.
+			if err := writeClientMessage(openAIWSBridgeInterruptAck(interruptResponseID)); err != nil {
+				turnErr = err
+				return
+			}
+			if turnErr == nil {
+				return // Preserve a real upstream terminal and its usage/history.
+			}
+			openAIWSAgentRecoveryFromContext(ctx).abort()
+			if result != nil {
+				result.ObservedUsageOnError = completedUsageObserved
+			}
+			if err := writeClientMessage(openAIWSBridgeInterruptedEvent(interruptResponseID)); err != nil {
+				turnErr = err
+				return
+			}
+			turnErr = errOpenAIWSBridgeInterrupted
+		}()
+	}
 	buildUpstreamRequest := func(requestBody []byte) (*http.Request, error) {
 		var upstreamReq *http.Request
 		var buildErr error
@@ -940,6 +997,15 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	wroteDownstream := false
 	pendingClientMessages := make([][]byte, 0, 4)
 	pendingClientMessageBytes := int64(0)
+	if state := extractOpenAICodexTurnState(resp.Header); translateTurnState && state != "" {
+		// Flush with this attempt's committed output, never from a discarded attempt.
+		metadata, _ := json.Marshal(struct {
+			Type    string            `json:"type"`
+			Headers map[string]string `json:"headers"`
+		}{"response.metadata", map[string]string{openAIWSTurnStateHeader: state}})
+		pendingClientMessages = append(pendingClientMessages, metadata)
+		pendingClientMessageBytes = int64(len(metadata))
+	}
 	capacityFailoverSuppressedLogged := false
 	clientDisconnected := false
 	officialOpenAIResponses := account != nil && account.Platform == PlatformOpenAI
@@ -1092,7 +1158,18 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if normalized, changed := normalizeCompletedImageGenerationStatus(upstreamMessage); changed {
 			upstreamMessage = normalized
 		}
-		eventType, eventResponseID, _ := parseOpenAIWSEventEnvelope(upstreamMessage)
+		eventType, eventResponseID, responseField := parseOpenAIWSEventEnvelope(upstreamMessage)
+		// A completion without a response payload does not end the Codex turn.
+		if eventType == "response.completed" && responseField.Type == gjson.Null {
+			continue
+		}
+		if reader != nil && account.Platform == PlatformOpenAI && eventType == "response.created" && eventResponseID != "" {
+			reader.bridgeInterruptMu.Lock()
+			if interruptResponseID == "" {
+				interruptResponseID = eventResponseID
+			}
+			reader.bridgeInterruptMu.Unlock()
+		}
 		responseModelObserver.ObserveOpenAI(upstreamMessage, eventType)
 		if responseID == "" && eventResponseID != "" {
 			responseID = eventResponseID
@@ -1124,9 +1201,10 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		}
 		if openAIWSMessageShouldParseUsage(eventType, upstreamMessage) {
 			parseOpenAIWSResponseUsageFromCompletedEvent(upstreamMessage, &usage)
-			if strictSession {
+			if strictSession || eventType == "response.completed" {
 				if _, observed := extractOpenAIUsageFromJSONBytes(upstreamMessage); observed {
-					usageObserved = true
+					usageObserved = usageObserved || strictSession
+					completedUsageObserved = completedUsageObserved || eventType == "response.completed"
 				}
 			}
 		}

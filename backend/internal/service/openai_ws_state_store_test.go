@@ -79,6 +79,26 @@ func TestOpenAIWSStateStore_SessionTurnStateTTL(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestOpenAIWSStateStore_SessionTurnStateIsolatedByAccount(t *testing.T) {
+	store := NewOpenAIWSStateStore(nil)
+	store.BindSessionTurnStateForAccount(9, 101, "shared-session", "turn-account-a", time.Hour)
+	store.BindSessionTurnStateForAccount(9, 202, "shared-session", "turn-account-b", time.Hour)
+
+	state, ok := store.GetSessionTurnStateForAccount(9, 101, "shared-session")
+	require.True(t, ok)
+	require.Equal(t, "turn-account-a", state)
+	state, ok = store.GetSessionTurnStateForAccount(9, 202, "shared-session")
+	require.True(t, ok)
+	require.Equal(t, "turn-account-b", state)
+
+	store.DeleteSessionTurnStateForAccount(9, 101, "shared-session")
+	_, ok = store.GetSessionTurnStateForAccount(9, 101, "shared-session")
+	require.False(t, ok)
+	state, ok = store.GetSessionTurnStateForAccount(9, 202, "shared-session")
+	require.True(t, ok)
+	require.Equal(t, "turn-account-b", state)
+}
+
 func TestOpenAIWSStateStore_SessionConnTTL(t *testing.T) {
 	store := NewOpenAIWSStateStore(nil)
 	store.BindSessionConn(9, "session_hash_conn_1", "conn_1", 30*time.Millisecond)

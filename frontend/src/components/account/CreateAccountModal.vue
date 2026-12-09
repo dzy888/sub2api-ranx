@@ -3424,7 +3424,10 @@
           <ProxyAdBanner />
         </div>
         <OpenAIProxySettings v-if="form.platform === 'openai' && accountCategory === 'oauth-based'"
-          v-model:mode="openaiProxyMode" v-model:single-proxy-id="form.proxy_id" v-model:proxy-ids="openaiProxyIds"
+          v-model:mode="openaiProxyMode" v-model:session-affinity="openaiProxySessionAffinity"
+          :session-max-concurrency="openaiSessionMaxConcurrency" @update:session-max-concurrency="onSessionLimitChange"
+          :session-slot-count="openaiSessionSlotCount" @update:session-slot-count="onSessionSlotCountChange"
+          v-model:single-proxy-id="form.proxy_id" v-model:proxy-ids="openaiProxyIds"
           :proxies="proxies" :loading="proxiesLoading" :load-error="proxiesLoadError"
           :user-id="authStore.user?.id" @retry="emit('retry-proxies')" />
         <ProxySelector v-else v-model="form.proxy_id" :proxies="proxies" />
@@ -3443,7 +3446,7 @@
         <div>
           <label class="input-label">{{ t('admin.accounts.concurrency') }}</label>
           <input v-model.number="form.concurrency" type="number" min="1" class="input"
-            @input="form.concurrency = Math.max(1, form.concurrency || 1)" />
+            @input="onConcurrencyManualInput()" />
         </div>
         <div>
           <label class="input-label">{{ t('admin.accounts.loadFactor') }}</label>
@@ -4888,6 +4891,34 @@ const openaiBPSOAuth = ref(false)
 const bpsOAuthModels = ref<string[]>([...DEFAULT_EXCEL_BPS_MODELS])
 const openaiProxyMode = ref<'single' | 'request'>('single')
 const openaiProxyIds = ref<number[]>([])
+const openaiProxySessionAffinity = ref(false)
+const openaiSessionMaxConcurrency = ref<number | null>(null)
+const openaiSessionSlotCount = ref<number | null>(null)
+// 会话数 / 单会话上限 / 账号并发三者联动：改前两者即按乘积回填并发，
+// 手改并发则停止自动推导（handEditedConcurrency）。
+const handEditedConcurrency = ref(false)
+const syncSessionBudget = () => {
+  if (handEditedConcurrency.value) return
+  const limit = openaiSessionMaxConcurrency.value ?? 0
+  const slots = openaiSessionSlotCount.value ?? 0
+  if (limit > 0 && slots > 0) form.concurrency = limit * slots
+}
+const onConcurrencyManualInput = () => {
+  form.concurrency = Math.max(1, form.concurrency || 1)
+  const limit = openaiSessionMaxConcurrency.value ?? 0
+  const slots = openaiSessionSlotCount.value ?? 0
+  handEditedConcurrency.value = form.concurrency !== limit * slots
+}
+const onSessionLimitChange = (value: number | null) => {
+  openaiSessionMaxConcurrency.value = value
+  handEditedConcurrency.value = false
+  syncSessionBudget()
+}
+const onSessionSlotCountChange = (value: number | null) => {
+  openaiSessionSlotCount.value = value
+  handEditedConcurrency.value = false
+  syncSessionBudget()
+}
 const openaiAuthorizationProxy = ref<{
   sessionId: string
   mode: 'single' | 'request'
@@ -5354,13 +5385,14 @@ const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OF
 const codexCLIOnlyEnabled = ref(false)
 const codexCLIOnlyAppServerEnabled = ref(false)
 const codexRequestCompressionEnabled = ref(false)
-type CodexFingerprintMode = 'off' | 'device' | 'session' | 'full'
+type CodexFingerprintMode = 'off' | 'device' | 'session' | 'full' | 'mock'
 const codexFingerprintMode = ref<CodexFingerprintMode>('off')
 const codexFingerprintModeOptions = computed(() => [
   { value: 'off' as CodexFingerprintMode, label: t('admin.accounts.openai.codexFingerprintOff') },
   { value: 'device' as CodexFingerprintMode, label: t('admin.accounts.openai.codexFingerprintDevice') },
   { value: 'session' as CodexFingerprintMode, label: t('admin.accounts.openai.codexFingerprintSession') },
   { value: 'full' as CodexFingerprintMode, label: t('admin.accounts.openai.codexFingerprintFull') },
+  { value: 'mock' as CodexFingerprintMode, label: t('admin.accounts.openai.codexFingerprintMock') },
 ])
 type AnthropicAPIKeyAuthScheme = 'x_api_key' | 'authorization_bearer'
 const anthropicPassthroughEnabled = ref(false)
@@ -6406,6 +6438,10 @@ const resetForm = () => {
   openaiBPSOAuth.value = false
   bpsOAuthModels.value = [...DEFAULT_EXCEL_BPS_MODELS]
   openaiProxyMode.value = 'single'
+  openaiProxySessionAffinity.value = false
+  openaiSessionMaxConcurrency.value = null
+  openaiSessionSlotCount.value = null
+  handEditedConcurrency.value = false
   openaiProxyIds.value = []
   openaiAuthorizationProxy.value = null
   autoBPS.reset()
@@ -6577,6 +6613,15 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
   if (accountCategory.value === 'oauth-based') {
     extra.openai_proxy_mode = openaiProxyMode.value
     extra.openai_proxy_ids = [...openaiProxyIds.value]
+    if (openaiProxyMode.value === 'request' && openaiProxySessionAffinity.value) {
+      extra.openai_request_proxy_session_affinity = true
+    }
+    if (openaiSessionMaxConcurrency.value) {
+      extra.openai_session_max_concurrency = openaiSessionMaxConcurrency.value
+    }
+    if (openaiSessionSlotCount.value) {
+      extra.openai_session_slot_count = openaiSessionSlotCount.value
+    }
     extra.openai_oauth_responses_websockets_v2_mode = openaiOAuthResponsesWebSocketV2Mode.value
     extra.openai_oauth_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiOAuthResponsesWebSocketV2Mode.value)
     applyAccountRPMSettings(extra, {
@@ -6687,6 +6732,9 @@ const buildOpenAICodexImportExtra = (supportsProxyGroup = true): Record<string, 
   if (!supportsProxyGroup) {
     delete extra.openai_proxy_mode
     delete extra.openai_proxy_ids
+    delete extra.openai_request_proxy_session_affinity
+    delete extra.openai_session_max_concurrency
+    delete extra.openai_session_slot_count
   }
   return Object.keys(extra).length > 0 ? extra : undefined
 }

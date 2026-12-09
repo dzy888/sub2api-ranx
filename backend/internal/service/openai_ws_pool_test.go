@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"net/http"
 	"strings"
 	"sync"
@@ -17,7 +18,7 @@ import (
 
 type openAIWSAccountRouteCaptureDialer struct{ accountID int64 }
 
-func (d *openAIWSAccountRouteCaptureDialer) Dial(ctx context.Context, _ string, _ http.Header, _ string) (openAIWSClientConn, int, http.Header, error) {
+func (d *openAIWSAccountRouteCaptureDialer) Dial(ctx context.Context, _ string, _ http.Header, _ string, _ *tlsfingerprint.Profile) (openAIWSClientConn, int, http.Header, error) {
 	d.accountID = upstreamroute.AccountIDFromContext(ctx)
 	return &openAIWSFakeConn{}, 0, nil, nil
 }
@@ -2366,6 +2367,7 @@ func (d *openAIWSFakeDialer) Dial(
 	wsURL string,
 	headers http.Header,
 	proxyURL string,
+	_ *tlsfingerprint.Profile,
 ) (openAIWSClientConn, int, http.Header, error) {
 	_ = ctx
 	_ = wsURL
@@ -2452,6 +2454,7 @@ func (d *openAIWSCountingDialer) Dial(
 	wsURL string,
 	headers http.Header,
 	proxyURL string,
+	_ *tlsfingerprint.Profile,
 ) (openAIWSClientConn, int, http.Header, error) {
 	_ = ctx
 	_ = wsURL
@@ -2468,6 +2471,7 @@ func (d *openAIWSFirstDialBlockingCaptureDialer) Dial(
 	wsURL string,
 	headers http.Header,
 	proxyURL string,
+	_ *tlsfingerprint.Profile,
 ) (openAIWSClientConn, int, http.Header, error) {
 	_ = wsURL
 	_ = proxyURL
@@ -2504,6 +2508,7 @@ func (d *openAIWSAlwaysFailDialer) Dial(
 	wsURL string,
 	headers http.Header,
 	proxyURL string,
+	_ *tlsfingerprint.Profile,
 ) (openAIWSClientConn, int, http.Header, error) {
 	_ = ctx
 	_ = wsURL
@@ -2661,6 +2666,7 @@ func (d *openAIWSNilConnDialer) Dial(
 	wsURL string,
 	headers http.Header,
 	proxyURL string,
+	_ *tlsfingerprint.Profile,
 ) (openAIWSClientConn, int, http.Header, error) {
 	_ = ctx
 	_ = wsURL
@@ -2693,11 +2699,11 @@ func TestOpenAIWSConnPool_SnapshotTransportMetrics(t *testing.T) {
 	dialer, ok := pool.clientDialer.(*coderOpenAIWSClientDialer)
 	require.True(t, ok)
 
-	_, err := dialer.proxyHTTPClient("http://127.0.0.1:28080")
+	_, err := dialer.proxyHTTPClient("http://127.0.0.1:28080", nil)
 	require.NoError(t, err)
-	_, err = dialer.proxyHTTPClient("http://127.0.0.1:28080")
+	_, err = dialer.proxyHTTPClient("http://127.0.0.1:28080", nil)
 	require.NoError(t, err)
-	_, err = dialer.proxyHTTPClient("http://127.0.0.1:28081")
+	_, err = dialer.proxyHTTPClient("http://127.0.0.1:28081", nil)
 	require.NoError(t, err)
 
 	snapshot := pool.SnapshotTransportMetrics()

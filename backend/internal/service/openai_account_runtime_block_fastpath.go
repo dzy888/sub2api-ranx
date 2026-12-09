@@ -12,11 +12,25 @@ import (
 )
 
 const (
-	openAIAccountStateUpdateTimeout       = 5 * time.Second
-	openAIOAuth429FallbackCooldown        = 5 * time.Second
-	openAIOAuth429RetryWindow             = 2 * time.Minute
-	openAIOAuth429RetryDelay              = 500 * time.Millisecond
-	openAIOAuth429MaxRetryDelay           = 8 * time.Second
+	openAIAccountStateUpdateTimeout = 5 * time.Second
+	openAIOAuth429FallbackCooldown  = 5 * time.Second
+	// 同账号 429 重试窗口。它决定「连续限流多久之后才判定这个号真的该停」。
+	// 窗口内每个 429 都按 codex-rs 的 Backoff 预算（5 次、服务端 Retry-After 优先）
+	// 原地重试，不 park；窗口一过，第一个 429 就把账号 park 掉并删除窗口，
+	// 之后同一波限流里的 429 全部原样漏给客户端（单账号部署还会转成 503）。
+	//
+	// 2 分钟只覆盖得住一两波短抖动：实测单号 50 并发、300KB 请求体时，上游的
+	// 限流是持续的，2 分钟一到就进入「park 5 秒 → 重新计数 → 再漏 429」的循环。
+	// 10 分钟让重试预算覆盖整段饱和期，只在真正持续十分钟都恢复不了时才 park。
+	openAIOAuth429RetryWindow = 10 * time.Minute
+	// 与 codex-rs 一致：429 走 RetryPolicy::Backoff，
+	// `server_retry_delay().unwrap_or_else(|| backoff(base, attempt))`
+	// （protocol/error.rs retry_delay、codex-client/retry.rs backoff）。
+	// 基准 200ms、指数翻倍、jitter 0.9~1.1；服务端给 Retry-After 时原样采信。
+	// 本地 backoff 上限取 3.2s，与源码 5 次重试（200/400/800/1.6/3.2s）的末次量级一致。
+	// 注意：该上限只约束本地退避，不截断服务端建议的等待时间。
+	openAIOAuth429RetryDelay              = 200 * time.Millisecond
+	openAIOAuth429MaxRetryDelay           = 3200 * time.Millisecond
 	openAIOAuth429MaxAccountAttempts      = 3
 	openAIStopSchedulingBridgeCooldown    = 2 * time.Minute
 	openAIOAuth429StormWindow             = 10 * time.Second
@@ -375,6 +389,17 @@ func (s *OpenAIGatewayService) markOpenAIOAuth429RateLimited(ctx context.Context
 	if disposition == openAIOAuth429Transient && s.openAIOAuth429RetryWindowActive(account) {
 		return
 	}
+	// 非默认 limit_id 家族耗尽时，冷却由 handle429Cooldown 落到具体模型上。
+	// 这里再阻塞整号，会让同账号上仍然有额度的模型一起停摆。
+	// coolExhaustedCodexFamily 若判定不出可归属的模型会返回 false，
+	// 随后 handle429Cooldown 仍会走整号兜底，因此这里提前返回不会失去保护。
+	// 注意不要 Delete retry 窗口：窗口由 ShouldRetryOpenAIOAuth429 的 LoadOrStore
+	// 懒创建，删除会让 handle429 立刻重建并再次早退，模型级冷却永远落不了地。
+	// 保留原来的 startedAt 时窗口会按原定 2 分钟自然过期。
+	if disposition == openAIOAuth429Transient &&
+		hasNonDefaultExhaustedCodexFamily(ParseCodexRateLimitHeaders(headers), time.Now()) {
+		return
+	}
 
 	now := time.Now()
 	cooldownUntil := now.Add(openAIOAuth429FallbackCooldown)
@@ -454,15 +479,28 @@ func (s *OpenAIGatewayService) openAIOAuth429RetryDeadline(account *Account) tim
 	return startedAt.Add(openAIOAuth429RetryWindow)
 }
 
+// openAIOAuth429SameAccountRetryDelay 返回本次同账号重试前的等待时长。
+//
+// 语义对齐 codex-rs protocol/src/error.rs retry_delay：
+//
+//	RetryPolicy::Backoff => server_retry_delay().unwrap_or_else(|| backoff(retry_count))
+//
+// 两个分支各司其职：
+//   - 服务端给了 Retry-After：睡到那个时刻（codex-client/retry.rs 的
+//     sleep_until(retry_after.deadline())），且不被本地 backoff 上限截断——
+//     截断会让 429 在服务端要求的冷却结束前就重试，反而把账号持续压在限流线上。
+//   - 服务端没给：返回 0，让 handler 走 RequestScopedTransient 的
+//     backoff(retry_count)（200ms 起、逐次翻倍）。若这里强行返回固定 200ms，
+//     handler 会一直走"显式值优先"分支，退避就永远不生长。
+//
+// 唯一的硬边界是同账号重试窗口 deadline（窗口过期后账号进入冷却）。
 func openAIOAuth429SameAccountRetryDelay(headers http.Header, deadline time.Time) time.Duration {
-	delay := openAIOAuth429RetryDelay
 	now := time.Now()
-	if resetAt := parseRetryAfterResetTime(headers, now); resetAt != nil && resetAt.After(now) {
-		delay = resetAt.Sub(now)
+	resetAt := parseRetryAfterResetTime(headers, now)
+	if resetAt == nil || !resetAt.After(now) {
+		return 0
 	}
-	if delay > openAIOAuth429MaxRetryDelay {
-		delay = openAIOAuth429MaxRetryDelay
-	}
+	delay := resetAt.Sub(now)
 	if remaining := time.Until(deadline); !deadline.IsZero() && delay > remaining {
 		delay = remaining
 	}

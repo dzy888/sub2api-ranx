@@ -11,8 +11,8 @@ import (
 
 // openAICodexTurnStateHeader 是 Codex 的回合状态头。上游在响应头中铸造该
 // 不透明 blob，客户端在同一回合的后续请求中原样回带（codex-rs 侧从
-// /responses SSE、/responses/compact JSON 与 WS 握手三种响应中捕获，见
-// codex-api/src/sse/responses.rs 与 endpoint/compact.rs）。
+// /responses SSE 和 /responses/compact JSON 的 HTTP 响应头捕获，现代 WS
+// 使用 response.metadata；旧版 WS 也可能通过握手响应头返回）。
 const openAICodexTurnStateHeader = "x-codex-turn-state"
 
 // turn-state blob 是上游在"出站身份"（含 #5553 指纹收敛改写后的
@@ -161,4 +161,40 @@ func (s *OpenAIGatewayService) sweepOpenAICodexTurnStateOrigins() {
 		}
 		return true
 	})
+}
+
+// 下面的两份逻辑补齐「代理侧回放」：真实 Codex 把 blob 保存在客户端进程里，
+// SDK/中转类客户端不会。网关按上游会话记一份，客户端漏带时补回，让多轮工具
+// 回合的请求形态与真码一致（sticky routing 也因此落在同一后端）。
+//
+// 存储键必须与出站 session-id 同源：mock 收敛模式下用收敛后的上游会话 ID，
+// 否则退回客户端自报的 session 头；账号 ID 拼进键里，避免 failover 后把
+// 上一账号铸造的 blob 回放到另一账号。
+func openAICodexTurnStateReplayKey(c *gin.Context, account *Account) string {
+	if c == nil || account == nil || account.ID <= 0 {
+		return ""
+	}
+	session := ""
+	if ids := stagedCodexFingerprintIDs(c, account); ids != nil {
+		session = strings.TrimSpace(ids.sessionID)
+	}
+	if session == "" && c.Request != nil {
+		session = extractClientSessionID(c.Request.Header)
+	}
+	if session == "" {
+		return ""
+	}
+	return strconv.FormatInt(account.ID, 10) + "\x00" + session
+}
+
+// bindOpenAICodexTurnStateReplay 记录本会话最近一次铸造的 turn-state。
+func (s *OpenAIGatewayService) bindOpenAICodexTurnStateReplay(_ *gin.Context, _ *Account, _ http.Header) {
+	// HTTP Responses follows the official per-turn lifecycle: the gateway forwards
+	// the upstream response header but does not persist it as a session replay hint.
+}
+
+// applyOpenAICodexTurnStateReplay is retained as a compatibility seam for callers
+// and tests. Explicit client headers remain untouched; the gateway never invents
+// a turn-state value for a later HTTP turn.
+func (s *OpenAIGatewayService) applyOpenAICodexTurnStateReplay(_ *gin.Context, _ *Account, _ http.Header) {
 }

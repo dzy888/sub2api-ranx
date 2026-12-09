@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -92,6 +93,7 @@ func (d *liveTestDialer) Dial(
 	wsURL string,
 	headers http.Header,
 	_ string,
+	_ *tlsfingerprint.Profile,
 ) (openAIWSClientConn, int, http.Header, error) {
 	d.url = wsURL
 	d.headers = headers.Clone()

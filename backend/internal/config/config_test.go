@@ -2184,6 +2184,11 @@ func TestValidateConfigErrors(t *testing.T) {
 			wantErr: "gateway.concurrency_slot_ttl_minutes",
 		},
 		{
+			name:    "gateway concurrency ramp invalid account",
+			mutate:  func(c *Config) { c.Gateway.OpenAIConcurrencyRampAccountIDs = []int64{0} },
+			wantErr: "gateway.openai_concurrency_ramp_account_ids",
+		},
+		{
 			name:    "gateway api key slot ttl negative",
 			mutate:  func(c *Config) { c.Gateway.APIKeySlotTTLSeconds = -1 },
 			wantErr: "gateway.api_key_slot_ttl_seconds",

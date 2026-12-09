@@ -1007,7 +1007,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		}
 		dialCtx, cancelDial := context.WithTimeout(upstreamroute.WithAccountID(ctx, account.ID), s.openAIWSDialTimeout())
 		finishCapture := captureOpenAIWSHandshake(ctx, account.ID, wsURL)
-		upstreamConn, statusCode, handshakeHeaders, err = dialer.Dial(dialCtx, wsURL, headers, proxyURL)
+		upstreamConn, statusCode, handshakeHeaders, err = dialer.Dial(dialCtx, wsURL, headers, proxyURL, s.resolveTLSFingerprintProfile(account))
 		finishCapture(statusCode, handshakeHeaders, err)
 		cancelDial()
 		if err == nil {

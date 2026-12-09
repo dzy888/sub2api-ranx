@@ -21,9 +21,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
-	"github.com/Wei-Shaw/sub2api/internal/util/transportdiag"
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 	"go.uber.org/zap"
@@ -225,27 +223,27 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			}
 
 			stageCodexFingerprintIDs(c, nil)
-			// 指纹收敛：与非透传路径同门控（仅 OAuth、legacy compact 形态跳过）。
-			// 一次性解析收敛 ID：请求体 client_metadata 在此改写（raw 字节外科
-			// 手术，透传热路径禁全量 Unmarshal），出站头改写由请求构造器读取
-			// context 中的同一份 IDs 完成（turn_id 等随机字段两侧必须一致）。
-			if !isOpenAIResponsesCompactPath(c) {
-				var clientHeaders http.Header
-				if c != nil && c.Request != nil {
-					clientHeaders = c.Request.Header
-				}
-				fpIDs := resolveCodexFingerprintIDsFromRequest(account, clientHeaders)
-				if fpIDs != nil {
-					fpBody, fpChanged, fpErr := applyCodexFingerprintClientMetadataRaw(body, fpIDs)
-					if fpErr != nil {
-						return nil, fpErr
-					}
-					if fpChanged {
-						body = fpBody
-					}
-				}
-				stageCodexFingerprintIDs(c, fpIDs)
+			// 指纹收敛：与非透传路径同门控（仅 OAuth）。一次性解析收敛 ID：请求体
+			// client_metadata 在此改写（raw 字节外科手术，透传热路径禁全量
+			// Unmarshal），出站头改写由请求构造器读取 context 中的同一份 IDs 完成
+			// （turn_id 等随机字段两侧必须一致）。
+			//
+			// compact 的体侧同样要收敛，避免体与头两套会话。
+			var clientHeaders http.Header
+			if c != nil && c.Request != nil {
+				clientHeaders = c.Request.Header
 			}
+			fpIDs := resolveCodexFingerprintIDsFromGin(c, account, clientHeaders, body)
+			if fpIDs != nil {
+				fpBody, fpChanged, fpErr := applyCodexFingerprintClientMetadataRaw(body, fpIDs)
+				if fpErr != nil {
+					return nil, fpErr
+				}
+				if fpChanged {
+					body = fpBody
+				}
+			}
+			stageCodexFingerprintIDs(c, fpIDs)
 		}
 	}
 	if account != nil && account.IsOpenAI() && !account.IsCopilotSDKEnabled() {
@@ -761,6 +759,12 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 
 	// 客户端回带的 x-codex-turn-state 若已知由其他账号铸造（failover 换号），
 	// 剥离后再出站（openai_codex_turn_state.go）。
+	if state, fromWSFrame := ctx.Value(openAIWSHTTPBridgeTurnStateKey{}).(string); fromWSFrame {
+		req.Header.Del(openAIWSTurnStateHeader)
+		if state != "" {
+			req.Header.Set(openAIWSTurnStateHeader, state)
+		}
+	}
 	s.guardOpenAICodexTurnStateEcho(c, account, req.Header)
 	if err := s.applyOpenAICodexTicket(ctx, account, extractOpenAICodexTicketModel(body), req.Header); err != nil {
 		return nil, err
@@ -851,16 +855,10 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	// （User-Agent / originator / version 同源自洽），客户端自报身份不会到达上游。
 	if account.UsesOpenAICodexProtocol() {
 		enforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(account))
+		applyCodexAccountDeviceIdentity(req.Header, account)
 		// Preserve the ordinary HTTP builder's anchored fallback for clients that
 		// send conversation history without an explicit session or cache key.
-		// Accounts with fingerprint convergence explicitly off keep the legacy
-		// header surface (no envelope-derived window/thread markers).
-		fingerprintOff := account.GetCodexFingerprintMode() == codexFingerprintOff
-		// The WS bridge resolves and stages the identity itself; without
-		// convergence it must not invent a session the WS turn never had.
-		bridgeWithoutConvergence := fingerprintOff && isOpenAIHTTPBridgeContext(ctx)
-		if !bridgeWithoutConvergence &&
-			c != nil && c.Request != nil && c.Request.Method == http.MethodPost &&
+		if c != nil && c.Request != nil && c.Request.Method == http.MethodPost &&
 			!isOpenAIResponsesCompactPath(c) &&
 			firstNonEmptyHeaderValue(req.Header, "session_id", "session-id", "conversation_id", "thread-id") == "" &&
 			codexTurnMetadataThreadID(req.Header.Get("x-codex-turn-metadata")) == "" &&
@@ -869,27 +867,10 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 				req.Header.Set("session_id", isolateOpenAIUpstreamSessionID(getAPIKeyIDFromContext(c), codexAccountIdentitySource(c, account), "content:"+seed))
 			}
 		}
-		// Same self-consistent session envelope as the non-passthrough builder;
-		// keep the isolated conversation_id so the inbound client value survives.
-		// Convergence-off keeps the legacy header surface (no window/thread),
-		// but keeps the hyphen alias in sync for clients that read it.
-		if fingerprintOff {
-			if !bridgeWithoutConvergence {
-				sessionID := strings.TrimSpace(req.Header.Get("session_id"))
-				if sessionID == "" {
-					sessionID = uuid.NewString()
-					req.Header.Set("session_id", sessionID)
-				}
-				req.Header.Set("session-id", sessionID)
-			}
-		} else {
-			applyCodexOutboundEnvelope(req.Header)
-		}
-		// The bridge's existing header allowlist omits thread-id; the WS
-		// handshake carries its projected value instead.
-		if isOpenAIHTTPBridgeContext(ctx) || transportdiag.RouteFromContext(ctx).Mode == "http_bridge" {
-			req.Header.Del("thread-id")
-		}
+		// Same self-consistent session envelope as the non-passthrough builder.
+		applyCodexOutboundEnvelope(req.Header)
+		// conversation_id is a ChatGPT-web-only marker for this wire.
+		req.Header.Del("conversation_id")
 	}
 
 	if req.Header.Get("content-type") == "" {
@@ -919,6 +900,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	}
 	s.detachOpenAIWSReadableProviderHeaders(ctx, req.Header, account)
 	s.pinBoundCodexTicketHarvestIdentity(req, account)
+	dropNonCodexConvergedHeaders(req.Header, account)
 
 	if account.IsCopilotSDKEnabled() {
 		return req, nil
@@ -2805,6 +2787,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthroughWithImage(
 			dataBytes := []byte(data)
 			trimmedData := strings.TrimSpace(data)
 			rawEventType := effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
+			// Codex keeps reading when the completion event has no response.
+			if rawEventType == "response.completed" && gjson.GetBytes(dataBytes, "response").Type == gjson.Null {
+				suppressCurrentEvent = true
+				continue
+			}
 			observer.ObserveOpenAI(dataBytes, rawEventType)
 			if needModelReplace {
 				line = s.replaceModelInSSELine(line, mappedModel, originalModel)

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,6 +30,7 @@ type ConcurrencyCache interface {
 	GetAccountConcurrency(ctx context.Context, accountID int64) (int, error)
 	GetAccountConcurrencyBatch(ctx context.Context, accountIDs []int64) (map[int64]int, error)
 
+	// 会话槽位管理见 SessionConcurrencyCache：不放进主接口，既有缓存桩无需全部实现。
 	// 账号等待队列（账号级）
 	IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error)
 	DecrementAccountWaitCount(ctx context.Context, accountID int64) error
@@ -315,6 +317,19 @@ const (
 	apiKeySlotTrackTimeout          = 2 * time.Second
 )
 
+// SessionConcurrencyCache 是「账号 + 会话」维度的可选槽位能力。
+// 上游按 session 计路由级并发配额（route_rate_limit_exceeded，实测约 26），
+// 收敛成少量会话后必须按会话限额。未实现该接口的缓存退化为不限。
+// 键格式: concurrency:session:{accountID}:{scope}（有序集合，成员为 requestID）
+type SessionConcurrencyCache interface {
+	AcquireSessionSlot(ctx context.Context, accountID int64, scope string, maxConcurrency int, requestID string) (bool, error)
+	ReleaseSessionSlot(ctx context.Context, accountID int64, scope, requestID string) error
+	GetSessionConcurrency(ctx context.Context, accountID int64, scope string) (int, error)
+	// ListOpenSessionScopes 返回该账号下仍有占用的会话 scope，用于会话溢出：
+	// 本会话已满时优先挪到别的空闲会话，而不是在原会话上死等。
+	ListOpenSessionScopes(ctx context.Context, accountID int64, limit int) ([]string, error)
+}
+
 // ConcurrencyService 管理账号和用户的并发限制。
 type ConcurrencyService struct {
 	cache             ConcurrencyCache
@@ -527,25 +542,111 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 	}
 
 	if acquired {
-		return &AcquireResult{
-			Acquired:  true,
-			RequestID: requestID,
-			ReleaseFunc: keepDrainingSlot(ctx, func(ctx context.Context) (bool, error) {
-				return s.cache.AcquireAccountSlot(ctx, accountID, maxConcurrency, requestID)
-			}, func() {
-				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				if err := s.cache.ReleaseAccountSlot(bgCtx, accountID, requestID); err != nil {
-					logger.LegacyPrintf("service.concurrency", "Warning: failed to release account slot for %d (req=%s): %v", accountID, requestID, err)
-				}
-			}),
-		}, nil
+		release := func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := s.cache.ReleaseAccountSlot(bgCtx, accountID, requestID); err != nil {
+				logger.LegacyPrintf("service.concurrency", "Warning: failed to release account slot for %d (req=%s): %v", accountID, requestID, err)
+			}
+		}
+		refresher, canRefresh := s.cache.(AccountSlotRefresher)
+		if interval, _ := ctx.Value(slotRenewalIntervalKey{}).(time.Duration); interval > 0 {
+			// 账号槽位的存活窗口可能短于配置的 TTL。
+			drainCtx := context.WithValue(ctx, slotRenewalIntervalKey{}, min(interval, accountSlotHeartbeatInterval))
+			release = keepDrainingSlot(drainCtx, func(refreshCtx context.Context) (bool, error) {
+				return s.cache.AcquireAccountSlot(refreshCtx, accountID, maxConcurrency, requestID)
+			}, release)
+		} else if canRefresh {
+			stopHeartbeat := startAccountSlotHeartbeat(ctx, refresher, accountID, requestID)
+			releaseSlot := release
+			release = func() {
+				stopHeartbeat()
+				releaseSlot()
+			}
+		}
+		return &AcquireResult{Acquired: true, RequestID: requestID, ReleaseFunc: release}, nil
 	}
 
 	return &AcquireResult{
 		Acquired:    false,
 		ReleaseFunc: nil,
 	}, nil
+}
+
+// AcquireSessionSlot 获取某个会话在一个账号上的槽位。
+// 与账号槽位相同的 TTL/清理语义，只是键多了一维 scope。
+func (s *ConcurrencyService) AcquireSessionSlot(ctx context.Context, accountID int64, scope string, maxConcurrency int) (*AcquireResult, error) {
+	return s.acquireSessionSlotOnScope(ctx, accountID, scope, maxConcurrency)
+}
+
+// AcquireSessionSlotWithOverflow 先在期望会话上取槽；该会话已满时，再从同账号的
+// 其它会话里挑一个仍有空位的继续尝试，成功则返回实际落到的 scope。
+//
+// 目的：会话闸门不能只看「我这个会话满没满」。同一个账号上别的会话可能还空着，
+// 死等原会话会让并发卡在个别热点会话上（一个槽排队、其它槽空闲）。溢出只在
+// 存在空闲时发生，不会突破各会话自己的上限。
+//
+// 返回的 scope 可能与入参不同，调用方必须用返回值做后续粘性处理。
+func (s *ConcurrencyService) AcquireSessionSlotWithOverflow(ctx context.Context, accountID int64, scope string, maxConcurrency int, overflowLimit int) (*AcquireResult, string, error) {
+	if maxConcurrency <= 0 || accountID <= 0 || strings.TrimSpace(scope) == "" {
+		return &AcquireResult{Acquired: true, ReleaseFunc: func() {}}, scope, nil
+	}
+	sessionCache, ok := s.cache.(SessionConcurrencyCache)
+	if !ok {
+		return &AcquireResult{Acquired: true, ReleaseFunc: func() {}}, scope, nil
+	}
+
+	if result, err := s.acquireSessionSlotOnScope(ctx, accountID, scope, maxConcurrency); err != nil || result.Acquired {
+		return result, scope, err
+	}
+
+	open, err := sessionCache.ListOpenSessionScopes(ctx, accountID, overflowLimit)
+	if err != nil {
+		// 枚举失败不算请求失败：退化为只在原会话上排队。
+		return &AcquireResult{Acquired: false}, scope, nil
+	}
+	for _, candidate := range open {
+		if candidate == scope {
+			continue
+		}
+		result, acquireErr := s.acquireSessionSlotOnScope(ctx, accountID, candidate, maxConcurrency)
+		if acquireErr != nil {
+			continue
+		}
+		if result.Acquired {
+			return result, candidate, nil
+		}
+	}
+	return &AcquireResult{Acquired: false}, scope, nil
+}
+
+func (s *ConcurrencyService) acquireSessionSlotOnScope(ctx context.Context, accountID int64, scope string, maxConcurrency int) (*AcquireResult, error) {
+	if maxConcurrency <= 0 || accountID <= 0 || strings.TrimSpace(scope) == "" {
+		return &AcquireResult{Acquired: true, ReleaseFunc: func() {}}, nil
+	}
+	sessionCache, ok := s.cache.(SessionConcurrencyCache)
+	if !ok {
+		return &AcquireResult{Acquired: true, ReleaseFunc: func() {}}, nil
+	}
+	requestID := generateRequestID()
+	acquired, err := sessionCache.AcquireSessionSlot(ctx, accountID, scope, maxConcurrency, requestID)
+	if err != nil {
+		return nil, err
+	}
+	if acquired {
+		return &AcquireResult{
+			Acquired:  true,
+			RequestID: requestID,
+			ReleaseFunc: func() {
+				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if err := sessionCache.ReleaseSessionSlot(bgCtx, accountID, scope, requestID); err != nil {
+					logger.LegacyPrintf("service.concurrency", "Warning: failed to release session slot for %d/%s (req=%s): %v", accountID, scope, requestID, err)
+				}
+			},
+		}, nil
+	}
+	return &AcquireResult{Acquired: false}, nil
 }
 
 // AcquireUserSlot attempts to acquire a concurrency slot for a user.

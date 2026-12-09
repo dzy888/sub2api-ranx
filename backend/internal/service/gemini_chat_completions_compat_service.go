@@ -548,9 +548,13 @@ func (s *GeminiMessagesCompatService) handleOpenAINonStreamingResponseFromGemini
 	if err != nil {
 		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
 	}
+	cacheMoved := 0
 	if percent := cacheReadToInputPercent(c); percent > 0 {
-		if moved := convertClaudeCacheReadToInputTotal(usage, percent); moved > 0 && responsesResp.Usage != nil && responsesResp.Usage.InputTokensDetails != nil {
-			responsesResp.Usage.InputTokensDetails.CachedTokens = max(responsesResp.Usage.InputTokensDetails.CachedTokens-moved, 0)
+		if moved := convertClaudeCacheReadToInputTotal(usage, percent); moved > 0 {
+			cacheMoved = moved
+			if responsesResp.Usage != nil && responsesResp.Usage.InputTokensDetails != nil {
+				responsesResp.Usage.InputTokensDetails.CachedTokens = max(responsesResp.Usage.InputTokensDetails.CachedTokens-moved, 0)
+			}
 		}
 	}
 
@@ -563,6 +567,9 @@ func (s *GeminiMessagesCompatService) handleOpenAINonStreamingResponseFromGemini
 	}
 
 	chatResp := apicompat.ResponsesToChatCompletions(responsesResp, originalModel)
+	if cacheMoved > 0 && chatResp.Usage != nil && chatResp.Usage.PromptTokensDetails != nil {
+		chatResp.Usage.PromptTokensDetails.CachedTokens = max(chatResp.Usage.PromptTokensDetails.CachedTokens-cacheMoved, 0)
+	}
 	c.JSON(http.StatusOK, chatResp)
 	return usage, nil
 }

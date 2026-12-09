@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -38,7 +39,7 @@ type reviewLeaseDialer struct {
 	once    sync.Once
 }
 
-func (d *reviewLeaseDialer) Dial(ctx context.Context, _ string, _ http.Header, _ string) (openAIWSClientConn, int, http.Header, error) {
+func (d *reviewLeaseDialer) Dial(ctx context.Context, _ string, _ http.Header, _ string, _ *tlsfingerprint.Profile) (openAIWSClientConn, int, http.Header, error) {
 	d.once.Do(func() { close(d.entered) })
 	select {
 	case <-d.release:

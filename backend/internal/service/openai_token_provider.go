@@ -145,6 +145,8 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 	cacheKey := OpenAITokenCacheKey(account)
 
 	// 1) Try cache first.
+	// Owners always use their current DB credential document, including after
+	// token rotation, revocation and conversion from a normal cached account.
 	if p.tokenCache != nil {
 		if token, err := p.tokenCache.GetAccessToken(ctx, cacheKey); err == nil && strings.TrimSpace(token) != "" {
 			slog.Debug("openai_token_cache_hit", "account_id", account.ID)

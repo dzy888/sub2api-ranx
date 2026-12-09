@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -235,7 +236,7 @@ type grokRealtimeDialerStub struct {
 	err     error
 }
 
-func (d grokRealtimeDialerStub) Dial(context.Context, string, http.Header, string) (openAIWSClientConn, int, http.Header, error) {
+func (d grokRealtimeDialerStub) Dial(context.Context, string, http.Header, string, *tlsfingerprint.Profile) (openAIWSClientConn, int, http.Header, error) {
 	return nil, d.status, d.headers, d.err
 }
 
@@ -263,7 +264,7 @@ type grokVoiceURLCaptureDialer struct {
 	url *string
 }
 
-func (d grokVoiceURLCaptureDialer) Dial(_ context.Context, wsURL string, _ http.Header, _ string) (openAIWSClientConn, int, http.Header, error) {
+func (d grokVoiceURLCaptureDialer) Dial(_ context.Context, wsURL string, _ http.Header, _ string, _ *tlsfingerprint.Profile) (openAIWSClientConn, int, http.Header, error) {
 	*d.url = wsURL
 	return nil, http.StatusNotFound, nil, errors.New("not found")
 }

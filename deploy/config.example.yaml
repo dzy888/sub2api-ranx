@@ -680,7 +680,8 @@ gateway:
   concurrency_slot_ttl_minutes: 30
   # Gradual concurrency ramp for selected accounts (empty = disabled).
   # 指定账号的并发放量渐变（空 = 关闭）。
-  # openai_concurrency_ramp_account_ids: [97, 98]
+  # Applies to regular HTTP/Responses WS slots with the shared Redis authority.
+  openai_concurrency_ramp_account_ids: []
   # Opt-in per-account Responses dispatch pacing in requests/minute.
   # 按账号限制 Responses 出站速率的灰度配置（次/分钟）。
   # openai_http_pacing_rpm:

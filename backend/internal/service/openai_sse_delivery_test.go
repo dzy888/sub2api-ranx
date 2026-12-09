@@ -96,6 +96,49 @@ func TestOpenAISSETerminalFlushDelivery(t *testing.T) {
 	}
 }
 
+// Codex rust-v0.174.0 skips response.completed without a response object.
+func TestOpenAISSEIgnoresEmptyCompletedEvents(t *testing.T) {
+	for _, mode := range []string{"native", "passthrough"} {
+		for _, payload := range []string{`{"type":"response.completed"}`, `{"type":"response.completed","response":null}`} {
+			for _, complete := range []bool{true, false} {
+				name := mode + "/missing"
+				if strings.Contains(payload, `null`) {
+					name = mode + "/null"
+				}
+				if !complete {
+					name += "/eof"
+				}
+				t.Run(name, func(t *testing.T) {
+					recorder := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(recorder)
+					c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+					ctx := c.Request.Context()
+					account := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+					svc := &OpenAIGatewayService{cfg: &config.Config{}, toolCorrector: NewCodexToolCorrector()}
+					body := "data: " + payload + "\n\n"
+					if complete {
+						body += "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_valid\",\"status\":\"completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n"
+					}
+					resp := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
+					var err error
+					if mode == "passthrough" {
+						_, err = svc.handleStreamingResponsePassthrough(ctx, resp, c, account, time.Now(), "", "")
+					} else {
+						_, err = svc.handleStreamingResponse(ctx, resp, c, account, time.Now(), "", "")
+					}
+					if complete {
+						require.NoError(t, err)
+						require.Contains(t, recorder.Body.String(), `"id":"resp_valid"`)
+					} else {
+						require.Error(t, err)
+						require.False(t, OpsStreamCompletedForAccount(c, account.ID))
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestOpenAIAPIKeyBareErrorRetainsUpstreamProvenance(t *testing.T) {
 	for _, errType := range []string{"api_error", "service_unavailable_error"} {
 		t.Run(errType, func(t *testing.T) {

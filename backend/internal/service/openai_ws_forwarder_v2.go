@@ -19,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
+	"golang.org/x/net/http/httpguts"
 )
 
 func validateOpenAIWSRegionalPayload(ctx context.Context, value any) error {
@@ -115,11 +116,40 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	turnState := ""
 	turnMetadata := ""
 	if c != nil && c.Request != nil {
-		turnState = strings.TrimSpace(c.GetHeader(openAIWSTurnStateHeader))
+		if state := extractOpenAICodexTurnState(c.Request.Header); state != "" {
+			headers := http.Header{http.CanonicalHeaderKey(openAIWSTurnStateHeader): {state}}
+			s.guardOpenAICodexTurnStateEcho(c, account, headers)
+			turnState = extractOpenAICodexTurnState(headers)
+		}
 		turnMetadata = strings.TrimSpace(c.GetHeader(openAIWSTurnMetadataHeader))
 	}
 	setOpenAIWSTurnMetadata(payload, turnMetadata)
-	applyStagedCodexFingerprintClientMetadata(c, account, payload)
+	// 注：指纹 stage 在 WS ingress 侧（openai_ws_forwarder_ingress.go 构造握手头之前）
+	// 完成；本函数也会被 ingress 复用，这里再 stage 一次可覆盖上一轮残留到本轮
+	// 的旧 ID（同一连接上的后续 turn 必须拿到新的 turn_id）。
+	stageWSFingerprintIDs(c, account, reqBody)
+	// 打票绑定（harvest）时握手头用票面 session，体侧保持客户端原样，与 HTTP
+	// 路径一致；普通流量才把收敛身份写进 client_metadata。
+	if s.harvestPinnedSessionForModel(ctx, account, mappedModel) == "" {
+		applyStagedCodexFingerprintClientMetadata(c, account, payload)
+	}
+	// The HTTP header is authoritative for this request. Do not carry a
+	// body-supplied state or attach the client's turn state to a pooled handshake.
+	switch metadata := payload["client_metadata"].(type) {
+	case map[string]any:
+		for key := range metadata {
+			if strings.EqualFold(key, openAIWSTurnStateHeader) {
+				delete(metadata, key)
+			}
+		}
+	case map[string]string:
+		for key := range metadata {
+			if strings.EqualFold(key, openAIWSTurnStateHeader) {
+				delete(metadata, key)
+			}
+		}
+	}
+	setOpenAIWSClientMetadataField(payload, openAIWSTurnStateHeader, turnState)
 	previousResponseID := openAIWSPayloadString(payload, "previous_response_id")
 	previousResponseIDKind := ClassifyOpenAIPreviousResponseIDKind(previousResponseID)
 	promptCacheKey := strings.TrimSpace(clientPromptCacheKey)
@@ -173,16 +203,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		sessionHash, legacySessionHash = openAIWSSessionHashesFromID(promptCacheKey)
 		attachOpenAILegacySessionHashToGin(c, legacySessionHash)
 	}
-	// 与 WS 接入路径共用执行作用域：codex 多智能体共用 session-id，turn state 与
-	// store=false 的连接绑定必须按线程隔离，同一线程在两条路径之间也才能共享状态。
-	// 作用域由 Forward 从改写前的原始请求算出后传入，reqBody 此时已带账号 namespace。
+	// Scope connection affinity by the original client identity. Turn state is
+	// supplied by the client for the current request, never by session affinity.
 	if executionScope = strings.TrimSpace(executionScope); executionScope != "" {
 		sessionHash = executionScope
-	}
-	if turnState == "" && stateStore != nil && sessionHash != "" {
-		if savedTurnState, ok := stateStore.GetSessionTurnState(groupID, sessionHash); ok {
-			turnState = savedTurnState
-		}
 	}
 	preferredConnID := ""
 	if stateStore != nil && previousResponseID != "" {
@@ -192,7 +216,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	}
 	storeDisabled := s.isOpenAIWSStoreDisabledInRequest(reqBody, account)
 	if stateStore != nil && storeDisabled && previousResponseID == "" && sessionHash != "" {
-		if connID, ok := stateStore.GetSessionConn(groupID, sessionHash); ok {
+		if connID, ok := stateStore.GetSessionConn(groupID, openAIWSConnScope(c, account, sessionHash)); ok {
 			preferredConnID = connID
 		}
 	}
@@ -201,8 +225,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		preferredConnID = anchor.connID
 	}
 	storeDisabledConnMode := s.openAIWSStoreDisabledConnMode()
-	forceNewConnByPolicy := shouldForceNewConnOnStoreDisabled(storeDisabledConnMode, lastFailureReason)
-	forceNewConn := forceNewConnByPolicy && storeDisabled && previousResponseID == "" && sessionHash != "" && preferredConnID == ""
+	forceNewConn := shouldForceNewConnForAccount(
+		storeDisabledConnMode, lastFailureReason,
+		storeDisabled, previousResponseID, sessionHash, preferredConnID, account,
+	)
 	wsHeaders, sessionResolution, buildHdrErr := s.buildOpenAIWSHeaders(
 		ctx,
 		c,
@@ -210,7 +236,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		token,
 		decision,
 		isCodexCLI,
-		turnState,
+		"", // Client turn state belongs to response.create, not the handshake.
 		turnMetadata,
 		promptCacheKey,
 		openAIWSPayloadString(payload, "model"),
@@ -284,6 +310,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		Account:     account,
 		WSURL:       wsURL,
 		Headers:     wsHeaders,
+		TLSProfile:  s.resolveTLSFingerprintWSProfile(account),
 		HeadersFactory: func(factoryCtx context.Context, headers http.Header) (http.Header, error) {
 			latest, err := s.admitOpenAITurnForGroup(factoryCtx, groupID, enforceGroup, account, mappedModel)
 			if err != nil {
@@ -474,21 +501,17 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		handshakeTurnState != "",
 		len(handshakeTurnState),
 	)
-	publishHandshakeTurnState := func() {
-		if handshakeTurnState == "" {
-			return
-		}
-		if stateStore != nil && sessionHash != "" {
-			stateStore.BindSessionTurnState(groupID, sessionHash, handshakeTurnState, s.openAIWSSessionStickyTTL())
-		}
-		if c != nil {
-			c.Header(http.CanonicalHeaderKey(openAIWSTurnStateHeader), handshakeTurnState)
-		}
+	// 握手状态仅供建立连接的请求使用。提交 HTTP 响应前，以本轮元数据为准。
+	// 在真正写入响应前保留状态，避免配额故障转移泄露本次尝试的状态。
+	var responseTurnState http.Header
+	if !lease.Reused() && handshakeTurnState != "" {
+		responseTurnState = http.Header{http.CanonicalHeaderKey(openAIWSTurnStateHeader): {handshakeTurnState}}
 	}
-	// An accelerated POST may still receive an explicit quota refusal. Keep
-	// this attempt's state private until it actually delivers a response.
-	if !accelerateHTTPSSE || !reqStream {
-		publishHandshakeTurnState()
+	metadataTurnStateSeen := false
+	commitResponseTurnState := func() {
+		if c != nil && !c.Writer.Written() {
+			s.relayOpenAICodexTurnState(c, account, responseTurnState)
+		}
 	}
 
 	checkBeforeWrite := func() error {
@@ -518,7 +541,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	// Only the optional cold-prewarm path needs a separate size preflight.
 	// Release its encoder buffer before awaiting the prewarm response. The
 	// usual path still encodes once, directly into the synchronous write.
-	preflightBeforePrewarm := accelerateHTTPSSE && s.isOpenAIWSGeneratePrewarmEnabled() &&
+	preflightBeforePrewarm := turnState == "" && accelerateHTTPSSE && s.isOpenAIWSGeneratePrewarmEnabled() &&
 		previousResponseID == "" && !lease.IsPrewarmed() && !NeedsToolContinuation(reqBody)
 	if preflightBeforePrewarm {
 		err = encodeOpenAIWSSSEPayload(payload, s.openAIWSSSEMaxPayloadBytes(), func(encoded []byte) error {
@@ -530,12 +553,12 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			return nil, err
 		}
 	}
-	if !isControlledExperiment(ctx) {
+	if turnState == "" && !isControlledExperiment(ctx) {
 		if err := s.performOpenAIWSGeneratePrewarm(ctx, lease, decision, payload, previousResponseID, reqBody, account, stateStore, groupID); err != nil {
 			var modelErr *openAIWSModelRejectionError
 			if errors.As(err, &modelErr) {
 				// Prewarm was rejected; the generation payload has not been sent.
-				if wsHeaders.Get(openAIWSTurnStateHeader) == "" && openAIWSModelFailureCanReplay(ctx, payloadAsJSONBytes(payload)) {
+				if turnState == "" && wsHeaders.Get(openAIWSTurnStateHeader) == "" && openAIWSModelFailureCanReplay(ctx, payloadAsJSONBytes(payload)) {
 					return nil, s.newOpenAIWSModelFailoverError(account, modelErr.payload)
 				}
 				c.Data(openAIWSModelFailureStatus(account, modelErr.payload), "application/json", modelErr.payload)
@@ -747,12 +770,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		if clientDisconnected {
 			return
 		}
-		if accelerateHTTPSSE && !wroteDownstream {
-			publishHandshakeTurnState()
-		}
 		if stripped, ok := stripOpenAISafetyReviewDetailsForClient(message); ok {
 			message = stripped
 		}
+		commitResponseTurnState()
 		needed := len(message) + 8
 		if cap(frameBuf) < needed {
 			frameBuf = make([]byte, 0, needed)
@@ -920,6 +941,10 @@ readLoop:
 		if eventType == "" {
 			continue
 		}
+		// Codex continues reading when a completion event has no response payload.
+		if eventType == "response.completed" && responseField.Type == gjson.Null {
+			continue
+		}
 		responseModelObserver.ObserveOpenAI(message, eventType)
 		eventCount++
 		if int64(eventCount) > nextSequenceNumber {
@@ -932,6 +957,12 @@ readLoop:
 				if value+1 > nextSequenceNumber {
 					nextSequenceNumber = value + 1
 				}
+			}
+		}
+		if eventType == "response.metadata" && !metadataTurnStateSeen && c != nil && !c.Writer.Written() {
+			if state := openAIWSMetadataTurnState(message); state != "" {
+				responseTurnState = http.Header{http.CanonicalHeaderKey(openAIWSTurnStateHeader): {state}}
+				metadataTurnStateSeen = true
 			}
 		}
 		if firstEventType == "" {
@@ -1070,7 +1101,7 @@ readLoop:
 			modelUnavailable := s.handleOpenAIWSErrorEventTransientFailure(eventCtx, account, mappedModel, lease.HandshakeHeaders(), message)
 			// Legacy SSE can buffer response.created/tool events before client output.
 			// Their presence must not grant a new model-error replay opportunity.
-			if modelUnavailable && !wroteDownstream && len(bufferedStreamEvents) == 0 && wsHeaders.Get(openAIWSTurnStateHeader) == "" && openAIWSModelFailureCanReplay(ctx, payloadAsJSONBytes(payload)) {
+			if modelUnavailable && !wroteDownstream && len(bufferedStreamEvents) == 0 && turnState == "" && wsHeaders.Get(openAIWSTurnStateHeader) == "" && openAIWSModelFailureCanReplay(ctx, payloadAsJSONBytes(payload)) {
 				lease.MarkBroken()
 				return nil, s.newOpenAIWSModelFailoverError(account, message)
 			}
@@ -1163,7 +1194,7 @@ readLoop:
 		}
 
 		if reqStream {
-			// Only these two control events may be held back in the accelerated
+			// Only control metadata events may be held back in the accelerated
 			// HTTP path. Keep the existing response.created/tool/unknown-event
 			// early flush contract. Bound memory and conservatively commit when
 			// either limit is reached; buffering never grants replay safety.
@@ -1265,6 +1296,7 @@ readLoop:
 			responseID = strings.TrimSpace(gjson.GetBytes(finalResponse, "id").String())
 		}
 
+		commitResponseTurnState()
 		c.Data(http.StatusOK, "application/json", stripOpenAISafetyReviewDetailsFromFailedResponseForClient(finalResponse))
 	} else {
 		flushStreamWriter(true)
@@ -1276,7 +1308,7 @@ readLoop:
 		stateStore.BindResponseConn(responseID, lease.ConnID(), ttl)
 	}
 	if stateStore != nil && storeDisabled && sessionHash != "" {
-		stateStore.BindSessionConn(groupID, sessionHash, lease.ConnID(), s.openAIWSSessionStickyTTL())
+		stateStore.BindSessionConn(groupID, openAIWSConnScope(c, account, sessionHash), lease.ConnID(), s.openAIWSSessionStickyTTL())
 	}
 	firstTokenMsValue := -1
 	if firstTokenMs != nil {
@@ -1317,6 +1349,30 @@ readLoop:
 // Spark rejects that tool upstream with HTTP 400 (invalid_request_error, param=tools);
 // Codex clients advertise it by default. Returns the (possibly unchanged) payload,
 // whether it changed, and any JSON decode error.
+// openAIWSMetadataTurnState extracts the first header value as Codex does.
+// Only printable ASCII can be relayed as an HTTP state header to that client.
+func openAIWSMetadataTurnState(message []byte) string {
+	var state string
+	gjson.GetBytes(message, "headers").ForEach(func(name, value gjson.Result) bool {
+		if !strings.EqualFold(name.String(), openAIWSTurnStateHeader) {
+			return true
+		}
+		for value.IsArray() {
+			value = value.Get("0")
+		}
+		if value.Type != gjson.String {
+			return true
+		}
+		candidate := value.String()
+		if strings.TrimSpace(candidate) == "" || !httpguts.ValidHeaderFieldValue(candidate) || strings.ContainsFunc(candidate, func(r rune) bool { return r < 0x20 || r > 0x7e }) {
+			return true
+		}
+		state = candidate
+		return false
+	})
+	return state
+}
+
 func stripCodexSparkImageGenerationToolFromRawPayload(payload []byte, model string) ([]byte, bool, error) {
 	if !isCodexSparkModel(model) {
 		return payload, false, nil

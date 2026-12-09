@@ -153,7 +153,13 @@ func (s *OpenAIGatewayService) doOpenAIProxyAttempt(req *http.Request, account *
 	defer func() { observeAttempt(resp, err) }()
 	defer func() { s.rateLimitService.observeQualityResponse(req.Context(), account, resp, err) }()
 	defer func() { controlledHTTPResponse(req.Context(), resp) }()
-	req, timingTrace := requesttiming.StartAttempt(req, account.ID, target.proxyID)
+	traceProxyID := target.proxyID
+	if route, scoped := openAIRequestProxyFromContext(req.Context(), account.ID); scoped && route.proxy == target.url {
+		// The selected proxy is held by the request lease, not Account.Proxy.
+		// Preserve its ID in successful traces as well as in error attribution.
+		traceProxyID = route.lease.ProxyID
+	}
+	req, timingTrace := requesttiming.StartAttempt(req, account.ID, traceProxyID)
 	defer func() { timingTrace.Response(resp, err) }()
 	defer func() {
 		if err != nil && target.proxyID >= 0 {
@@ -175,7 +181,11 @@ func (s *OpenAIGatewayService) doOpenAIProxyAttempt(req *http.Request, account *
 	if err := applyCodexRequestCompression(req, account); err != nil {
 		return nil, err
 	}
-	resp, err = s.httpUpstream.Do(req, target.url, account.ID, account.Concurrency)
+	if profile := s.resolveTLSFingerprintProfile(account); profile != nil {
+		resp, err = s.httpUpstream.DoWithTLS(req, target.url, account.ID, account.Concurrency, profile)
+	} else {
+		resp, err = s.httpUpstream.Do(req, target.url, account.ID, account.Concurrency)
+	}
 	if options, ok := pelicanTestOptionsFromContext(req.Context()); ok && options.nativeOAuthTransport != nil && !IsAstraSourceAcquisition(req.Context()) {
 		// Fail-open ticket admission may still send natively. Check the final
 		// sent request too: fast admission can install a ticket in the adapter.

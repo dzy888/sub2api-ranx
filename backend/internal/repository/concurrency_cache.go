@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -26,7 +27,9 @@ import (
 const (
 	// 并发槽位键前缀（有序集合）
 	// 格式: concurrency:account:{accountID}
-	accountSlotKeyPrefix = "concurrency:account:"
+	accountSlotKeyPrefix     = "concurrency:account:"
+	sessionSlotKeyPrefix     = "concurrency:session:"
+	liveSessionSlotKeyPrefix = "concurrency:live:session:"
 	// 格式: concurrency:user:{userID}
 	userSlotKeyPrefix = "concurrency:user:"
 	// 格式: concurrency:api_key:{apiKeyID}
@@ -55,6 +58,16 @@ const (
 
 	// 默认槽位过期时间（分钟），可通过配置覆盖
 	defaultSlotTTLMinutes = 15
+
+	// accountSlotLiveTTLSeconds 是账号槽位的存活窗口。
+	//
+	// 账号槽位由请求侧心跳续期（见 ConcurrencyService 的 accountSlotHeartbeat），
+	// 因此窗口可以远小于「超长请求」级别的 slotTTL：心跳每 30 秒一次，连丢两次
+	// 才过期。好处是即使某条释放路径漏调 ReleaseAccountSlot，该槽位最多 2 分钟
+	// 后就不再计入并发——而不是按 30 分钟的槽位 TTL 一直把「当前并发」撑着。
+	// 之前管理端看到的并发数长期虚高就是这个原因：漏释放率很低但 TTL 太长，
+	// 稳态残留数 ≈ 漏释放率 × TTL。
+	accountSlotLiveTTLSeconds = 120
 
 	// 活跃索引用来替代后台任务全量 SCAN 槽位键。
 	// member 是账号/用户 ID，score 是“预计仍需关注到”的 Redis Unix 秒时间戳。
@@ -584,7 +597,7 @@ type concurrencyCache struct {
 	slotTTLSeconds       int                // 槽位过期时间（秒）
 	waitQueueTTLSeconds  int                // 等待队列过期时间（秒）
 	apiKeySlotTTLSeconds int                // 普通 API Key 槽位独立过期时间（秒）；<=0 继承 slotTTLSeconds
-	rampAccounts         map[int64]struct{} // 需要平滑放量的账号；nil 表示全部关闭
+	rampAccounts         map[int64]struct{} // immutable after wiring；nil 表示全部关闭
 }
 
 // NewConcurrencyCache 创建并发控制缓存
@@ -887,20 +900,31 @@ func runScriptInt64Pair(ctx context.Context, rdb *redis.Client, script *redis.Sc
 
 // Account slot operations
 
+// accountSlotTTL 返回账号槽位的存活窗口。取配置值与心跳窗口的较小值，
+// 保证即使管理员把 concurrency_slot_ttl_minutes 调得很大，账号并发也不会
+// 被漏释放的槽位长期撑高。
+func (c *concurrencyCache) accountSlotTTL() int {
+	if c.slotTTLSeconds > 0 && c.slotTTLSeconds < accountSlotLiveTTLSeconds {
+		return c.slotTTLSeconds
+	}
+	return accountSlotLiveTTLSeconds
+}
+
 func (c *concurrencyCache) AcquireAccountSlot(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
 	key := accountSlotKey(accountID)
 	// 时间戳在 Lua 脚本内使用 Redis TIME 命令获取，确保多实例时钟一致
+	ttl := c.accountSlotTTL()
 	keys := []string{key, liveAccountSlotKey(accountID)}
 	if _, enabled := c.rampAccounts[accountID]; enabled {
 		keys = append(keys, accountConcurrencyRampKey(accountID))
 	}
-	result, now, err := runScriptInt64Pair(ctx, c.rdb, acquireScript, keys, maxConcurrency, c.slotTTLSeconds, requestID)
+	result, now, err := runScriptInt64Pair(ctx, c.rdb, acquireScript, keys, maxConcurrency, ttl, requestID)
 	if err != nil {
 		return false, err
 	}
 	if result == 1 {
 		// 成功占槽后标记活跃账号，后台清理即可从索引定位候选账号。
-		c.touchActiveIndexAt(ctx, accountActiveIndexKey, accountID, now+int64(c.slotTTLSeconds))
+		c.touchActiveIndexAt(ctx, accountActiveIndexKey, accountID, now+int64(ttl))
 	}
 	return result == 1, nil
 }
@@ -983,10 +1007,82 @@ func (c *concurrencyCache) ReleaseAccountSlot(ctx context.Context, accountID int
 	return nil
 }
 
+func sessionSlotKey(accountID int64, scope string) string {
+	return fmt.Sprintf("%s%d:%s", sessionSlotKeyPrefix, accountID, scope)
+}
+
+func liveSessionSlotKey(accountID int64, scope string) string {
+	return fmt.Sprintf("%s%d:%s", liveSessionSlotKeyPrefix, accountID, scope)
+}
+
+// AcquireSessionSlot 在同一账号的会话维度上占槽，用于把单会话并发压在上游
+// 单会话路由配额之内。脚本与账号槽位共用，仅键不同。
+func (c *concurrencyCache) AcquireSessionSlot(ctx context.Context, accountID int64, scope string, maxConcurrency int, requestID string) (bool, error) {
+	result, _, err := runScriptInt64Pair(ctx, c.rdb, acquireScript,
+		[]string{sessionSlotKey(accountID, scope), liveSessionSlotKey(accountID, scope)},
+		maxConcurrency, c.slotTTLSeconds, requestID)
+	if err != nil {
+		return false, err
+	}
+	return result == 1, nil
+}
+
+func (c *concurrencyCache) ReleaseSessionSlot(ctx context.Context, accountID int64, scope, requestID string) error {
+	return c.rdb.ZRem(ctx, sessionSlotKey(accountID, scope), requestID).Err()
+}
+
+func (c *concurrencyCache) GetSessionConcurrency(ctx context.Context, accountID int64, scope string) (int, error) {
+	result, err := getCountScript.Run(ctx, c.rdb,
+		[]string{sessionSlotKey(accountID, scope), liveSessionSlotKey(accountID, scope)}, c.slotTTLSeconds).Int()
+	if err != nil {
+		return 0, err
+	}
+	return result, nil
+}
+
+// ListOpenSessionScopes 返回该账号下仍有并发占用的会话 scope。
+// 只用于会话溢出判定：调用方据此挑一个空闲会话，而不是在原会话上死等。
+func (c *concurrencyCache) ListOpenSessionScopes(ctx context.Context, accountID int64, limit int) ([]string, error) {
+	if limit <= 0 {
+		limit = 64
+	}
+	prefix := fmt.Sprintf("%s%d:", sessionSlotKeyPrefix, accountID)
+	now := time.Now().Unix()
+	scopes := make([]string, 0, limit)
+	var cursor uint64
+	for len(scopes) < limit {
+		keys, next, err := c.rdb.Scan(ctx, cursor, prefix+"*", 200).Result()
+		if err != nil {
+			return scopes, err
+		}
+		for _, key := range keys {
+			// 与计数脚本同口径：只统计 TTL 窗口内的成员，过期成员视为空闲。
+			vals, err := c.rdb.ZRangeWithScores(ctx, key, 0, -1).Result()
+			if err != nil {
+				continue
+			}
+			live := 0
+			for _, v := range vals {
+				if int64(v.Score) > now-int64(c.slotTTLSeconds) {
+					live++
+				}
+			}
+			if live > 0 {
+				scopes = append(scopes, strings.TrimPrefix(key, prefix))
+			}
+		}
+		cursor = next
+		if cursor == 0 {
+			break
+		}
+	}
+	return scopes, nil
+}
+
 func (c *concurrencyCache) GetAccountConcurrency(ctx context.Context, accountID int64) (int, error) {
 	key := accountSlotKey(accountID)
 	// 时间戳在 Lua 脚本内使用 Redis TIME 命令获取
-	result, err := getCountScript.Run(ctx, c.rdb, []string{key, liveAccountSlotKey(accountID)}, c.slotTTLSeconds).Int()
+	result, err := getCountScript.Run(ctx, c.rdb, []string{key, liveAccountSlotKey(accountID)}, c.accountSlotTTL()).Int()
 	if err != nil {
 		return 0, err
 	}
@@ -1002,7 +1098,7 @@ func (c *concurrencyCache) GetAccountConcurrencyBatch(ctx context.Context, accou
 	if err != nil {
 		return nil, fmt.Errorf("redis TIME: %w", err)
 	}
-	cutoffTime := now.Unix() - int64(c.slotTTLSeconds)
+	cutoffTime := now.Unix() - int64(c.accountSlotTTL())
 
 	pipe := c.rdb.Pipeline()
 	type accountCmd struct {
@@ -1761,7 +1857,7 @@ func (c *concurrencyCache) GetAccountsLoadBatch(ctx context.Context, accounts []
 	if err != nil {
 		return nil, fmt.Errorf("redis TIME: %w", err)
 	}
-	cutoffTime := now.Unix() - int64(c.slotTTLSeconds)
+	cutoffTime := now.Unix() - int64(c.accountSlotTTL())
 
 	pipe := c.rdb.Pipeline()
 
@@ -1913,7 +2009,7 @@ func (c *concurrencyCache) getUsersLoadBatchExcluding(ctx context.Context, users
 
 func (c *concurrencyCache) CleanupExpiredAccountSlots(ctx context.Context, accountID int64) error {
 	key := accountSlotKey(accountID)
-	_, err := cleanupExpiredSlotsScript.Run(ctx, c.rdb, []string{key}, c.slotTTLSeconds).Result()
+	_, err := cleanupExpiredSlotsScript.Run(ctx, c.rdb, []string{key}, c.accountSlotTTL()).Result()
 	if err == nil {
 		// 单账号清理后同步索引，保持后台批量清理的候选集准确。
 		c.refreshAccountActiveIndex(ctx, accountID)

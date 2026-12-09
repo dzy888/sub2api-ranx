@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -26,11 +27,11 @@ type readableTicketLoopbackDialer struct {
 	p, q     string
 }
 
-func (d readableTicketLoopbackDialer) Dial(ctx context.Context, address string, headers http.Header, proxy string) (openAIWSClientConn, int, http.Header, error) {
+func (d readableTicketLoopbackDialer) Dial(ctx context.Context, address string, headers http.Header, proxy string, _ *tlsfingerprint.Profile) (openAIWSClientConn, int, http.Header, error) {
 	if address != "wss://chatgpt.com/backend-api/codex/responses" || (proxy != d.p && proxy != d.q) {
 		return nil, 0, nil, fmt.Errorf("fixture refuses unrecognized destination or proxy")
 	}
-	return d.delegate.Dial(ctx, "ws://127.0.0.1:1/v1/responses", headers, proxy)
+	return d.delegate.Dial(ctx, "ws://127.0.0.1:1/v1/responses", headers, proxy, nil)
 }
 
 type readableTicketObservation struct {

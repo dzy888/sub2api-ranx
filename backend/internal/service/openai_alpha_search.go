@@ -317,6 +317,20 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchResponsesWebSearchRequest(c
 	}
 	applyCodexAccountIdentityHeaders(req.Header, codexAccountIdentitySource(c, account), apiKeyID)
 	enforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(account))
+	// alpha search 与 /responses 走同一个 codex 后端，收敛时必须同形：否则每次
+	// 搜索都会以客户端原会话出站，绕过 mock 会话数上限。
+	if account.UsesOpenAICodexProtocol() {
+		applyCodexAccountDeviceIdentity(req.Header, account)
+		if ids := resolveCodexFingerprintIDsFromGin(c, account, c.Request.Header, body); ids != nil {
+			applyCodexFingerprintHeaders(req.Header, ids)
+			applyCodexOutboundEnvelope(req.Header)
+			req.Header.Set("Session_ID", ids.sessionID)
+			req.Header.Set("Conversation_ID", ids.sessionID)
+			dropNonCodexConvergedHeaders(req.Header, account)
+			// 当前 Codex 的 HTTP 请求不带 OpenAI-Beta；与 /responses 保持一致。
+			req.Header.Del("OpenAI-Beta")
+		}
+	}
 	applyOpenAIAPIKeyIdentityHeaders(req.Header, account, s.codexIdentityOverrideUA(account))
 	account.ApplyHeaderOverridesWithContext(req.Context(), req.Header)
 	return req, nil
@@ -457,6 +471,14 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchRequest(ctx context.Context
 			req.Header.Set("User-Agent", canonical.userAgent)
 		}
 		enforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(account))
+		// 与 /responses 同一套收敛身份：搜索同样是上游可见的请求，不能带着
+		// 客户端原会话出去，否则每次搜索都在上游多造一个 session。
+		applyCodexAccountDeviceIdentity(req.Header, account)
+		if ids := resolveCodexFingerprintIDsFromGin(c, account, c.Request.Header, body); ids != nil {
+			applyCodexFingerprintHeaders(req.Header, ids)
+			applyCodexOutboundEnvelope(req.Header)
+			dropNonCodexConvergedHeaders(req.Header, account)
+		}
 	}
 
 	applyOpenAIAPIKeyIdentityHeaders(req.Header, account, s.codexIdentityOverrideUA(account))

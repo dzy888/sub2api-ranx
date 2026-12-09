@@ -1679,9 +1679,11 @@ type GatewayOpenAIWSConfig struct {
 	// IngressPreviousResponseRecoveryEnabled: ingress 模式收到 previous_response_not_found 时，是否允许自动去掉 previous_response_id 重试一次（默认 true）
 	IngressPreviousResponseRecoveryEnabled bool `mapstructure:"ingress_previous_response_recovery_enabled"`
 	// StoreDisabledConnMode: store=false 且无可复用会话连接时的建连策略（strict/adaptive/off）
-	// - strict: 强制新建连接（隔离优先）
+	// - strict: 强制新建连接（隔离优先；指纹收敛账号除外，见下）
 	// - adaptive: 仅在高风险失败后强制新建连接（性能与隔离折中）
 	// - off: 不强制新建连接（复用优先）
+	// 开启 Codex 指纹收敛的账号握手身份已按 mock 会话分桶，连接池只会在同桶内
+	// 复用，隔离仍由池键保证，因此 strict 也允许复用空闲连接。
 	StoreDisabledConnMode string `mapstructure:"store_disabled_conn_mode"`
 	// StoreDisabledForceNewConn: store=false 且无可复用粘连连接时是否强制新建连接（默认 true，保障会话隔离）
 	// 兼容旧配置；当 StoreDisabledConnMode 为空时才生效。

@@ -179,18 +179,23 @@ func (s *TLSFingerprintProfileService) ResolveTLSProfile(account *Account) *tlsf
 		return nil
 	}
 	id := account.GetTLSFingerprintProfileID()
-	if id > 0 {
-		if p := s.GetProfileByID(id); p != nil {
-			return p
+	if s != nil {
+		if id > 0 {
+			if p := s.GetProfileByID(id); p != nil {
+				return p
+			}
+		}
+		if id == -1 {
+			// 随机选择一个 profile
+			if p := s.getRandomProfile(); p != nil {
+				return p
+			}
 		}
 	}
-	if id == -1 {
-		// 随机选择一个 profile
-		if p := s.getRandomProfile(); p != nil {
-			return p
-		}
+	// 内置默认按平台选择：OpenAI/Codex 用 rustls 近似，Anthropic 用 Node 默认。
+	if account.Platform == PlatformOpenAI {
+		return tlsfingerprint.RustlsProfile()
 	}
-	// TLS 启用但无绑定 profile → 空 Profile → dialer 使用内置默认值
 	return &tlsfingerprint.Profile{Name: "Built-in Default (Node.js 24.x)"}
 }
 
@@ -256,4 +261,25 @@ func (s *TLSFingerprintProfileService) invalidateAndNotify(ctx context.Context) 
 			logger.LegacyPrintf("service.tls_fp_profile", "[TLSFPProfileService] Failed to notify cache update: %v", err)
 		}
 	}
+}
+
+// resolveTLSFingerprintProfile 是 nil 安全的解析入口，供网关出站路径使用。
+func (s *OpenAIGatewayService) resolveTLSFingerprintProfile(account *Account) *tlsfingerprint.Profile {
+	if s == nil || s.tlsFPProfileService == nil {
+		return nil
+	}
+	return s.tlsFPProfileService.ResolveTLSProfile(account)
+}
+
+// resolveTLSFingerprintWSProfile 返回 WS 握手使用的 profile：ALPN 去掉 h2。
+// WebSocket Upgrade 走 HTTP/1.1（coder/websocket 不支持 RFC 8441），h2 ALPN
+// 会让握手失败；其余参数沿用账号的指纹。
+func (s *OpenAIGatewayService) resolveTLSFingerprintWSProfile(account *Account) *tlsfingerprint.Profile {
+	profile := s.resolveTLSFingerprintProfile(account)
+	if profile == nil {
+		return nil
+	}
+	clone := *profile
+	clone.ALPNProtocols = nil
+	return &clone
 }

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,9 @@ import (
 	"log/slog"
 	"math/rand"
 	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,7 +69,7 @@ const (
 	// 陈旧版本可能被优先丢弃（HTTP 200 + 流内 server_is_overloaded）；非官方客户端配不出
 	// 官方身份时整体回退到本常量，因此它必须跟随官方 CLI 的当前发布版本，
 	// 落后多个版本会让这些请求稳定落在被优先丢弃的一侧。
-	codexCLIVersion = "0.146.0"
+	codexCLIVersion = "0.172.0"
 	// Codex 限额快照仅用于后台展示/诊断，不需要每个成功请求都立即落库。
 	openAICodexSnapshotPersistMinInterval = 30 * time.Second
 	// 配额自动暂停时，超过该时长仍未刷新的 used% 快照视为陈旧，不再据此暂停账号。
@@ -76,42 +80,50 @@ const (
 
 // OpenAI allowed headers whitelist (for non-passthrough).
 var openaiAllowedHeaders = map[string]bool{
-	"accept-language":         true,
-	"content-type":            true,
-	"conversation_id":         true,
-	"openai-beta":             true,
-	"user-agent":              true,
-	"originator":              true,
-	"session_id":              true,
-	"session-id":              true,
-	"x-client-request-id":     true,
-	"x-codex-beta-features":   true,
-	"x-codex-installation-id": true,
-	"x-codex-turn-state":      true,
-	"x-codex-turn-metadata":   true,
-	"x-codex-window-id":       true,
-	responsesLiteHeaderKey:    true,
+	"accept-language":          true,
+	"content-type":             true,
+	"conversation_id":          true,
+	"openai-beta":              true,
+	"user-agent":               true,
+	"originator":               true,
+	"session_id":               true,
+	"session-id":               true,
+	"thread-id":                true,
+	"thread_id":                true,
+	"x-openai-subagent":        true,
+	"x-client-request-id":      true,
+	"x-codex-parent-thread-id": true,
+	"x-codex-beta-features":    true,
+	"x-codex-installation-id":  true,
+	"x-codex-turn-state":       true,
+	"x-codex-turn-metadata":    true,
+	"x-codex-window-id":        true,
+	responsesLiteHeaderKey:     true,
 }
 
 // OpenAI passthrough allowed headers whitelist.
 // 透传模式下仅放行这些低风险请求头，避免将非标准/环境噪声头传给上游触发风控。
 var openaiPassthroughAllowedHeaders = map[string]bool{
-	"accept":                  true,
-	"accept-language":         true,
-	"content-type":            true,
-	"conversation_id":         true,
-	"openai-beta":             true,
-	"user-agent":              true,
-	"originator":              true,
-	"session_id":              true,
-	"session-id":              true,
-	"x-client-request-id":     true,
-	"x-codex-beta-features":   true,
-	"x-codex-installation-id": true,
-	"x-codex-turn-state":      true,
-	"x-codex-turn-metadata":   true,
-	"x-codex-window-id":       true,
-	responsesLiteHeaderKey:    true,
+	"accept":                   true,
+	"accept-language":          true,
+	"content-type":             true,
+	"conversation_id":          true,
+	"openai-beta":              true,
+	"user-agent":               true,
+	"originator":               true,
+	"session_id":               true,
+	"session-id":               true,
+	"thread-id":                true,
+	"thread_id":                true,
+	"x-openai-subagent":        true,
+	"x-client-request-id":      true,
+	"x-codex-parent-thread-id": true,
+	"x-codex-beta-features":    true,
+	"x-codex-installation-id":  true,
+	"x-codex-turn-state":       true,
+	"x-codex-turn-metadata":    true,
+	"x-codex-window-id":        true,
+	responsesLiteHeaderKey:     true,
 }
 
 // codex_cli_only 拒绝时记录的请求头白名单（仅用于诊断日志，不参与上游透传）
@@ -142,6 +154,9 @@ type OpenAICodexUsageSnapshot struct {
 	SecondaryWindowMinutes      *int     `json:"secondary_window_minutes,omitempty"`
 	PrimaryOverSecondaryPercent *float64 `json:"primary_over_secondary_percent,omitempty"`
 	UpdatedAt                   string   `json:"updated_at,omitempty"`
+	// Families 保存全部 limit_id 家族的读数（含默认家族 codex）。
+	// 上面的 primary/secondary 字段等价于 Families[codex]，保留是为了兼容既有调用方。
+	Families map[string]CodexLimitFamily `json:"families,omitempty"`
 }
 
 // NormalizedCodexLimits contains normalized 5h/7d rate limit data
@@ -551,10 +566,15 @@ type OpenAIGatewayService struct {
 	codexWSAnchors          codexWSAnchorStore
 	priorityScheduling      prioritySchedulingState
 	priorityAnalysis        priorityAnalysisFlights
+	tlsFPProfileService     *TLSFingerprintProfileService
 	excelBPSRecoveryMu      sync.Mutex
 	excelBPSRecoveryCancel  context.CancelFunc
 	excelBPSRecoveryDone    chan struct{}
 	excelBPSRecoveryStopped bool
+
+	// debugGatewayBodyFile 是 SUB2API_DEBUG_GATEWAY_BODY 的写出目标，供
+	// OpenAI 出站请求快照使用（GatewayService 侧另有一份，同一个环境变量）。
+	debugGatewayBodyFile atomic.Pointer[os.File]
 
 	excelBPSWarmMu         sync.Mutex
 	excelBPSWarmCancel     context.CancelFunc
@@ -678,6 +698,12 @@ func WithOpenAIRPMCache(cache RPMCache) OpenAIGatewayOption {
 	return func(s *OpenAIGatewayService) { s.rpmCache = cache }
 }
 
+// WithTLSFingerprintProfileService supplies the TLS profile resolver for OpenAI
+// egress. Application Wire injects it; embedders may omit it (no fingerprint).
+func WithTLSFingerprintProfileService(service *TLSFingerprintProfileService) OpenAIGatewayOption {
+	return func(s *OpenAIGatewayService) { s.tlsFPProfileService = service }
+}
+
 // WithOpenAIAuthConnections supplies the durable grant service to standalone
 // gateway embedders. Application Wire supplies it after resolving the cycle.
 func WithOpenAIAuthConnections(connections *OpenAIOAuthReauthService) OpenAIGatewayOption {
@@ -768,8 +794,72 @@ func NewOpenAIGatewayService(
 	}
 
 	svc.logOpenAIWSModeBootstrap()
+	svc.initDebugGatewayBodyFile()
 	svc.StartOpenAICodexTicketHarvester()
 	return svc
+}
+
+// debugGatewayBodyFile holds the SUB2API_DEBUG_GATEWAY_BODY sink for the OpenAI
+// path. GatewayService keeps its own copy for the Anthropic builder; both read
+// the same env var and append to the same file.
+func (s *OpenAIGatewayService) initDebugGatewayBodyFile() {
+	path := strings.TrimSpace(os.Getenv(debugGatewayBodyEnv))
+	if path == "" {
+		return
+	}
+	switch strings.ToLower(path) {
+	case "1", "true", "yes", "on":
+		path = debugGatewayBodyDefaultFilename
+	}
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		path = filepath.Join(path, debugGatewayBodyDefaultFilename)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	s.debugGatewayBodyFile.Store(f)
+	slog.Info("gateway debug logging enabled", "path", path)
+}
+
+// debugLogGatewaySnapshot appends one request snapshot. See
+// GatewayService.debugLogGatewaySnapshot for the format.
+func (s *OpenAIGatewayService) debugLogGatewaySnapshot(tag string, headers http.Header, body []byte, extra map[string]string) {
+	f := s.debugGatewayBodyFile.Load()
+	if f == nil {
+		return
+	}
+	var buf strings.Builder
+	fmt.Fprintf(&buf, "\n========== [%s] %s ==========\n", time.Now().Format("2006-01-02 15:04:05.000"), tag)
+	if len(extra) > 0 {
+		fmt.Fprint(&buf, "--- context ---\n")
+		keys := make([]string, 0, len(extra))
+		for k := range extra {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(&buf, "  %s: %s\n", k, extra[k])
+		}
+	}
+	fmt.Fprint(&buf, "--- headers ---\n")
+	for _, k := range sortHeadersByWireOrder(headers) {
+		for _, v := range headers[k] {
+			fmt.Fprintf(&buf, "  %s: %s\n", k, safeHeaderValueForLog(k, v))
+		}
+	}
+	fmt.Fprint(&buf, "--- body ---\n")
+	if len(body) == 0 {
+		fmt.Fprint(&buf, "  (empty)\n")
+	} else {
+		var pretty bytes.Buffer
+		if json.Indent(&pretty, body, "  ", "  ") == nil {
+			fmt.Fprintf(&buf, "  %s\n", pretty.Bytes())
+		} else {
+			fmt.Fprintf(&buf, "  %s\n", body)
+		}
+	}
+	_, _ = f.WriteString(buf.String())
 }
 
 // ResolveChannelMapping 解析渠道级模型映射（代理到 ChannelService）

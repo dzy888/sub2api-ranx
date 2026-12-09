@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -104,7 +105,7 @@ type wsSSETestDialer struct {
 	calls  atomic.Int32
 }
 
-func (d *wsSSETestDialer) Dial(context.Context, string, http.Header, string) (openAIWSClientConn, int, http.Header, error) {
+func (d *wsSSETestDialer) Dial(context.Context, string, http.Header, string, *tlsfingerprint.Profile) (openAIWSClientConn, int, http.Header, error) {
 	d.calls.Add(1)
 	return d.conn, d.status, http.Header{}, d.err
 }
@@ -183,6 +184,60 @@ func TestOpenAIWSSSEAccelerationFlushesMetadataBeforeContent(t *testing.T) {
 	require.Len(t, conn.writes, 1)
 	require.Equal(t, "response.create", conn.writes[0]["type"])
 	require.Equal(t, true, conn.writes[0]["stream"], "preserve the existing OAuth WS payload contract")
+}
+
+func TestOpenAIWSSSEForwardsTurnStateOnReusedConnection(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	conn := &openAIWSCaptureConn{events: [][]byte{
+		[]byte(`{"type":"response.metadata","headers":{"x-codex-turn-state":"sampling-state"}}`),
+		[]byte(`{"type":"response.completed","response":{"id":"resp_first","model":"gpt-5.1"}}`),
+		[]byte(`{"type":"response.completed","response":{"id":"resp_second","model":"gpt-5.1"}}`),
+		[]byte(`{"type":"response.completed","response":{"id":"resp_third","model":"gpt-5.1"}}`),
+	}}
+	dialer := &openAIWSCaptureDialer{conn: conn}
+	upstream := &httpUpstreamRecorder{}
+	svc := wsSSETestService(t, &wsSSETestDialer{}, upstream)
+	svc.getOpenAIWSConnPool().setClientDialerForTest(dialer)
+	account := wsSSETestAccount()
+	body := []byte(`{"model":"gpt-5.1","stream":true,"instructions":"test","input":[{"role":"user","content":"hello"}],"client_metadata":{"test-key":"keep","X-Codex-Turn-State":"body-state"}}`)
+
+	forward := func(state string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		c.Request.Header.Set("session-id", "test-turn-state-session")
+		if state != "" {
+			c.Request.Header.Set(openAIWSTurnStateHeader, state)
+		}
+		SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+		result, err := svc.Forward(context.Background(), c, account, body)
+		require.NoError(t, err)
+		require.True(t, result.OpenAIWSMode)
+		return w
+	}
+
+	state := forward("").Result().Header.Get(openAIWSTurnStateHeader)
+	require.Equal(t, "sampling-state", state)
+	require.Empty(t, forward(state).Result().Header.Get(openAIWSTurnStateHeader))
+	require.Empty(t, forward("").Result().Header.Get(openAIWSTurnStateHeader))
+	require.Equal(t, 1, dialer.DialCount())
+	require.Nil(t, upstream.lastReq)
+
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	require.Len(t, conn.writes, 3)
+	for i, want := range []string{"", state, ""} {
+		metadata, ok := conn.writes[i]["client_metadata"].(map[string]any)
+		require.True(t, ok)
+		require.Equal(t, "keep", metadata["test-key"])
+		require.NotContains(t, metadata, "X-Codex-Turn-State")
+		if want == "" {
+			require.NotContains(t, metadata, openAIWSTurnStateHeader)
+		} else {
+			require.Equal(t, want, metadata[openAIWSTurnStateHeader])
+		}
+	}
 }
 
 func TestOpenAIWSSSEAccelerationDoesNotReplayAfterSend(t *testing.T) {

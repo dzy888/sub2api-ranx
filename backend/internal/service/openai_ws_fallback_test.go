@@ -308,3 +308,22 @@ func TestShouldLogOpenAIWSPayloadSchema(t *testing.T) {
 	svc.cfg.Gateway.OpenAIWS.PayloadLogSampleRate = 1
 	require.True(t, svc.shouldLogOpenAIWSPayloadSchema(2))
 }
+
+func TestShouldForceNewConnForAccountAllowsReuseWhenConverged(t *testing.T) {
+	converged := newTestOAuthAccount(1, map[string]any{codexFingerprintModeExtraKey: "mock"})
+	plain := &Account{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+
+	forced := func(account *Account) bool {
+		return shouldForceNewConnForAccount(openAIWSStoreDisabledConnModeStrict, "", true, "", "session-hash", "", account)
+	}
+	// 收敛账号握手身份已按桶稳定，可以复用空闲连接。
+	require.False(t, forced(converged))
+	// 未收敛仍保持 strict 的「首帧新连接」隔离。
+	require.True(t, forced(plain))
+	// 有 previous_response_id 或已粘连连接时两种账号都复用。
+	require.False(t, shouldForceNewConnForAccount(openAIWSStoreDisabledConnModeStrict, "", true, "resp_1", "h", "", plain))
+	require.False(t, shouldForceNewConnForAccount(openAIWSStoreDisabledConnModeStrict, "", true, "", "h", "conn-1", plain))
+	// store 未关闭或策略为 off 时不强制。
+	require.False(t, shouldForceNewConnForAccount(openAIWSStoreDisabledConnModeStrict, "", false, "", "h", "", plain))
+	require.False(t, shouldForceNewConnForAccount(openAIWSStoreDisabledConnModeOff, "", true, "", "h", "", plain))
+}

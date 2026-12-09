@@ -208,8 +208,18 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 	if normalizeOpenAIOAuthResponsesCompatibilityFields(reqBody) {
 		result.Modified = true
 	}
-	// 工具续链需求会影响存储策略与 input 过滤逻辑。
+	// 工具续链需求会影响存储策略与 input 过滤逻辑。必须在补齐信封字段之前判定：
+	// 补出来的 tool_choice="auto" 本身会被当成续链信号，若先补再判，会把普通
+	// 首轮请求误判成续链，进而保留 input id、不再默认 store=false。
 	needsToolContinuation := NeedsToolContinuation(reqBody)
+	// 补齐真实 Codex 无条件发送的字段（见 codex-rs client.rs:1369 的
+	// ResponsesApiRequest 字面量）。缺这些字段的请求一眼就不是官方客户端。
+	// readable replay 的 controls digest 在 spoof 之前就已记录（openai_409_omit_history.go
+	// 的 oauthControlsDigest 覆盖 tool_choice / parallel_tool_calls），此处再补会让
+	// digest 与实际请求不一致。replay 的 body 本身来自原始快照，字段已经齐备。
+	if !opts.PreserveReadableReplay && alignCodexRequestEnvelope(reqBody) {
+		result.Modified = true
+	}
 
 	model := ""
 	if v, ok := reqBody["model"].(string); ok {
@@ -2022,3 +2032,139 @@ func normalizeCodexTools(reqBody map[string]any) bool {
 
 	return modified
 }
+
+// alignCodexRequestEnvelope 补上官方客户端每次都发的字段。
+//
+// 出处 codex-rs/core/src/client.rs:1369 的 ResponsesApiRequest 构造：
+//
+//	tool_choice          恒为 "auto"（非 Option，必发）
+//	parallel_tool_calls  必发 bool
+//	store                恒为 false
+//	stream               恒为 true
+//	include              至少包含 "reasoning.encrypted_content"
+//	reasoning            Some(...)，含 effort / summary
+//
+// 只补缺省值，不覆盖客户端/上层策略已经写好的字段。
+func alignCodexRequestEnvelope(reqBody map[string]any) bool {
+	if reqBody == nil {
+		return false
+	}
+	changed := false
+
+	// tool_choice 既可以是字符串，也可以是 allowed_tools 对象；只在缺失或空串时补，
+	// 不能覆盖客户端声明的对象形态。
+	switch v := reqBody["tool_choice"].(type) {
+	case string:
+		if strings.TrimSpace(v) == "" {
+			reqBody["tool_choice"] = "auto"
+			changed = true
+		}
+	case nil:
+		reqBody["tool_choice"] = "auto"
+		changed = true
+	}
+	if _, ok := reqBody["parallel_tool_calls"].(bool); !ok {
+		reqBody["parallel_tool_calls"] = true
+		changed = true
+	}
+
+	// include 只在完全缺失时补默认值。客户端已声明的 include 是其协议意图
+	// （例如 lite / replay 形态会省略 encrypted_content），不能在此改写。
+	if _, exists := reqBody["include"]; !exists {
+		reqBody["include"] = []any{codexIncludeReasoningEncrypted}
+		changed = true
+	}
+
+	// reasoning 对象只在完全缺失时建壳，不填 effort：effort 由模型映射与后缀
+	// 推导链决定（openai_reasoning_effort_candidates），提前写死会覆盖推导结果。
+	if _, exists := reqBody["reasoning"]; !exists {
+		reqBody["reasoning"] = map[string]any{}
+		changed = true
+	}
+	return changed
+}
+
+// alignCodexWSResponseCreateFrame 在原始字节上补齐 WS response.create 的必发字段。
+//
+// 出处 codex-api/src/common.rs:467-495 的 ResponseCreateWsRequest：
+// tool_choice / parallel_tool_calls / store / include 均非 Option，reasoning 也在
+// From<&ResponsesApiRequest> 里全量拷贝，因此真实客户端每条 response.create 都带。
+// WS ingress 把客户端帧原样转发，客户端省略这些字段时出站帧就会比真实客户端短。
+//
+// 与 alignCodexRequestEnvelope 保持同样的「只补缺省、不覆盖客户端声明」语义；
+// 用 sjson 逐字段写入，避免对可能数 MB 的帧做全量 Unmarshal/Marshal。
+func alignCodexWSResponseCreateFrame(body []byte) ([]byte, bool, error) {
+	return alignCodexWSResponseCreateFrameWithStore(body, true)
+}
+
+// alignCodexWSResponseCreateFrameWithStore 由调用方决定是否补 store。
+//
+// store 参与 isOpenAIWSStoreDisabledInRequestRaw 的「字段是否显式声明」判定，
+// 从而影响会话亲和与连接复用：只有 OAuth（Codex）账号该补 false，API-key
+// 账号补了会把普通请求误判成 store-disabled。
+func alignCodexWSResponseCreateFrameWithStore(body []byte, withStore bool) ([]byte, bool, error) {
+	if len(body) == 0 {
+		return body, false, nil
+	}
+	root := gjson.ParseBytes(body)
+	if !root.IsObject() {
+		return body, false, nil
+	}
+	// 只处理 response.create（缺 type 的帧也已在上游归一为 response.create）。
+	if typ := strings.TrimSpace(root.Get("type").String()); typ != "" && typ != "response.create" {
+		return body, false, nil
+	}
+
+	next := body
+	changed := false
+	setDefault := func(path string, value any) error {
+		if root.Get(path).Exists() {
+			return nil
+		}
+		updated, err := sjson.SetBytes(next, path, value)
+		if err != nil {
+			return err
+		}
+		next = updated
+		changed = true
+		return nil
+	}
+
+	// tool_choice 不补：HTTP 侧 alignCodexRequestEnvelope 已经只在缺失时补，
+	// 而 WS 帧的 tool_choice 还承载 additional_tools / namespace 语义，凭空
+	// 写入 "auto" 会覆盖「未声明工具选择」这一状态。
+	if err := setDefault("parallel_tool_calls", true); err != nil {
+		return body, false, err
+	}
+	// store 只在 withStore（OAuth/Codex 账号）时补：它参与
+	// isOpenAIWSStoreDisabledInRequestRaw 的「字段是否显式声明」判定，凭空给
+	// API-key 请求写入 false 会把它误判成 store-disabled 并触发 strict affinity。
+	if withStore {
+		if err := setDefault("store", false); err != nil {
+			return body, false, err
+		}
+	}
+	if !root.Get("include").Exists() {
+		updated, err := sjson.SetBytes(next, "include", []string{codexIncludeReasoningEncrypted})
+		if err != nil {
+			return body, false, err
+		}
+		next = updated
+		changed = true
+	}
+	if !root.Get("reasoning").Exists() {
+		updated, err := sjson.SetRawBytes(next, "reasoning", []byte(`{}`))
+		if err != nil {
+			return body, false, err
+		}
+		next = updated
+		changed = true
+	}
+	return next, changed, nil
+}
+
+const (
+	codexIncludeReasoningEncrypted = "reasoning.encrypted_content"
+	// 官方默认档位来自模型目录的 default_reasoning_level，网关侧取 medium。
+	codexDefaultReasoningEffort = "medium"
+)

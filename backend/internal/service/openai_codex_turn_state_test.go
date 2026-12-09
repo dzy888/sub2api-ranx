@@ -394,3 +394,20 @@ func TestBuildOpenAIWSHeaders_CarriesSessionBetaFeatures(t *testing.T) {
 	require.Empty(t, apiKeyHeaders.Get("x-codex-beta-features"),
 		"非 Codex 后端不注入")
 }
+
+func TestApplyOpenAICodexBetaFeaturesCanonicalizesConvergedAccounts(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	converged := newTestOAuthAccount(1, map[string]any{codexFingerprintModeExtraKey: "mock"})
+	h := http.Header{}
+	h.Set("x-codex-beta-features", "some_agent_feature,remote_compaction_v2")
+	applyOpenAICodexBetaFeatures(nil, converged, h)
+	require.Equal(t, openAIRemoteCompactionV2Feature, h.Get("x-codex-beta-features"),
+		"收敛账号必须声明同一组特性，客户端的私有集合不能留在握手头里")
+
+	// 未收敛账号保持客户端集合。
+	plain := &Account{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	other := http.Header{}
+	other.Set("x-codex-beta-features", "some_agent_feature")
+	applyOpenAICodexBetaFeatures(nil, plain, other)
+	require.Equal(t, "some_agent_feature", other.Get("x-codex-beta-features"))
+}

@@ -148,11 +148,17 @@ func (s *OpenAIGatewayService) requestCodexHarvestProbe(ctx context.Context, acc
 		sessionID = uuid.NewString()
 	}
 	req.Header.Set("session_id", sessionID)
+	req.Header.Set("session-id", sessionID)
 	if err := resolveAndSetOpenAIChatGPTAccountHeaders(ctx, s.accountRepo, req.Header, account); err != nil {
 		out.Err = err
 		return
 	}
 	applyOpenAICodexTicketHarvestIdentity(req.Header, model)
+	// 探针也要是普通 Codex root turn 的形状：设备段跟随账号，线程等于会话。
+	applyCodexAccountDeviceIdentity(req.Header, account)
+	req.Header.Set("thread-id", sessionID)
+	req.Header.Set("x-client-request-id", sessionID)
+	req.Header.Set("x-codex-window-id", sessionID+":0")
 	if ctx.Err() != nil {
 		out.Err = ctx.Err()
 		return
@@ -162,7 +168,12 @@ func (s *OpenAIGatewayService) requestCodexHarvestProbe(ctx context.Context, acc
 		return
 	}
 	out.Sent = true
-	resp, err := s.httpUpstream.Do(req, proxy, account.ID, account.Concurrency)
+	var resp *http.Response
+	if profile := s.resolveTLSFingerprintProfile(account); profile != nil {
+		resp, err = s.httpUpstream.DoWithTLS(req, proxy, account.ID, account.Concurrency, profile)
+	} else {
+		resp, err = s.httpUpstream.Do(req, proxy, account.ID, account.Concurrency)
+	}
 	if err != nil {
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()

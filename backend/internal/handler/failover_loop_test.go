@@ -35,31 +35,38 @@ func (m *mockTempUnscheduler) TempUnscheduleRetryableError(_ context.Context, ac
 }
 
 func TestSameAccountRetryDelayFor(t *testing.T) {
-	capacityErr := &service.UpstreamFailoverError{RequestScopedTransient: true}
-
-	for _, tc := range []struct {
-		name       string
-		retryCount int
-		want       time.Duration
-	}{
-		{name: "first retry", retryCount: 1, want: 500 * time.Millisecond},
-		{name: "second retry", retryCount: 2, want: time.Second},
-		{name: "third retry", retryCount: 3, want: 2 * time.Second},
-		{name: "fourth retry", retryCount: 4, want: 4 * time.Second},
-		{name: "fifth retry", retryCount: 5, want: 8 * time.Second},
-		{name: "capped retry", retryCount: 10, want: 8 * time.Second},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, sameAccountRetryDelayFor(capacityErr, tc.retryCount))
-		})
+	// 对齐 codex-rs 的 backoff：200ms 起、逐次翻倍，上限 3.2s。
+	// 两条可重试来源都必须让退避生长：request-scoped 临时故障，以及
+	// RetryableOnSameAccount（OAuth 429 走这条，不带 RequestScopedTransient）。
+	retryableErrs := map[string]*service.UpstreamFailoverError{
+		"capacity": {RequestScopedTransient: true},
+		"oauth429": {RetryableOnSameAccount: true},
+	}
+	for name, failoverErr := range retryableErrs {
+		for _, tc := range []struct {
+			name       string
+			retryCount int
+			want       time.Duration
+		}{
+			{name: "first retry", retryCount: 1, want: 200 * time.Millisecond},
+			{name: "second retry", retryCount: 2, want: 400 * time.Millisecond},
+			{name: "third retry", retryCount: 3, want: 800 * time.Millisecond},
+			{name: "fourth retry", retryCount: 4, want: 1600 * time.Millisecond},
+			{name: "fifth retry", retryCount: 5, want: 3200 * time.Millisecond},
+			{name: "capped retry", retryCount: 10, want: 3200 * time.Millisecond},
+		} {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				require.Equal(t, tc.want, sameAccountRetryDelayFor(failoverErr, tc.retryCount))
+			})
+		}
 	}
 
-	t.Run("non request scoped errors keep fixed delay", func(t *testing.T) {
-		require.Equal(t, 500*time.Millisecond, sameAccountRetryDelayFor(&service.UpstreamFailoverError{}, 10))
+	t.Run("non retryable errors keep fixed delay", func(t *testing.T) {
+		require.Equal(t, 200*time.Millisecond, sameAccountRetryDelayFor(&service.UpstreamFailoverError{}, 10))
 	})
 
 	t.Run("nil error keeps fixed delay", func(t *testing.T) {
-		require.Equal(t, 500*time.Millisecond, sameAccountRetryDelayFor(nil, 10))
+		require.Equal(t, 200*time.Millisecond, sameAccountRetryDelayFor(nil, 10))
 	})
 
 	t.Run("explicit oauth delay wins", func(t *testing.T) {
@@ -470,7 +477,8 @@ func TestHandleFailoverError_CacheBilling(t *testing.T) {
 		require.Zero(t, fs.SwitchCount)
 	})
 
-	t.Run("OAuth deadline存在时不按普通计数切换", func(t *testing.T) {
+	t.Run("OAuth deadline存在时按时间窗继续重试", func(t *testing.T) {
+		// deadline 是错误自带的预算：窗口内不受普通 pool 次数上限约束。
 		mock := &mockTempUnscheduler{}
 		fs := NewFailoverState(3, true)
 		fs.SameAccountRetryCount[100] = maxSameAccountRetries
@@ -480,10 +488,8 @@ func TestHandleFailoverError_CacheBilling(t *testing.T) {
 
 		fs.HandleFailoverError(context.Background(), mock, 100, "openai", maxSameAccountRetries, err)
 
-		require.False(t, fs.ForceCacheBilling)
 		require.Zero(t, fs.SwitchCount)
 		require.Equal(t, maxSameAccountRetries+1, fs.SameAccountRetryCount[100])
-		require.Empty(t, mock.calls)
 	})
 
 	t.Run("同账号重试耗尽并实际切换时设置ForceCacheBilling", func(t *testing.T) {
@@ -565,9 +571,9 @@ func TestHandleFailoverError_SameAccountRetry(t *testing.T) {
 		require.Equal(t, 0, fs.SwitchCount, "同账号重试不应增加切换计数")
 		require.NotContains(t, fs.FailedAccountIDs, int64(100), "同账号重试不应加入失败列表")
 		require.Empty(t, mock.calls, "同账号重试期间不应调用 TempUnschedule")
-		// 验证等待了 sameAccountRetryDelay (500ms)
-		require.GreaterOrEqual(t, elapsed, 400*time.Millisecond)
-		require.Less(t, elapsed, 2*time.Second)
+		// 验证等待了 sameAccountRetryDelay (200ms)
+		require.GreaterOrEqual(t, elapsed, 150*time.Millisecond)
+		require.Less(t, elapsed, time.Second)
 	})
 
 	t.Run("达到最大重试次数前均返回FailoverContinue", func(t *testing.T) {

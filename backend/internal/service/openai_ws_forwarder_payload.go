@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"unsafe"
 
@@ -195,6 +196,11 @@ func (s *OpenAIGatewayService) buildOpenAIWSHeaders(
 	// 管理员显式配置传入（上面写进 headers 的值只在强制统一被关闭时才参与配对）。
 	if account != nil && account.UsesOpenAICodexProtocol() {
 		enforceCodexIdentityHeadersWithUA(headers, s.codexIdentityOverrideUA(account))
+		applyCodexAccountDeviceIdentity(headers, account)
+		// Same self-consistent session envelope as the HTTP builders; the WS
+		// handshake must not disagree with the body about who the session is.
+		applyCodexOutboundEnvelope(headers)
+		headers.Del("conversation_id")
 	}
 
 	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）。
@@ -218,7 +224,16 @@ func (s *OpenAIGatewayService) buildOpenAIWSHeaders(
 	}
 	s.detachOpenAIWSReadableProviderHeaders(ctx, headers, account)
 	s.restoreBoundCodexTicketHarvestIdentity(ctx, headers, account)
+	dropNonCodexConvergedHeaders(headers, account)
 
+	if account != nil {
+		s.debugLogGatewaySnapshot("UPSTREAM_WS_HANDSHAKE", headers, nil, map[string]string{
+			"account":        fmt.Sprintf("%d(%s)", account.ID, account.Name),
+			"transport":      string(decision.Transport),
+			"model":          routingModel,
+			"codex_protocol": strconv.FormatBool(account.UsesOpenAICodexProtocol()),
+		})
+	}
 	return headers, sessionResolution, nil
 }
 
@@ -238,6 +253,40 @@ func (s *OpenAIGatewayService) detachOpenAIWSReadableProviderHeaders(ctx context
 			headers.Set("conversation_id", headers.Get("session_id"))
 		}
 	}
+}
+
+// stageWSFingerprintIDs 为 WS 入口解析并暂存指纹收敛 ID。
+//
+// 与 HTTP 的 openai_gateway_forward 保持一致：同一份 IDs 同时供请求体
+// （applyStagedCodexFingerprintClientMetadata）与握手头
+// （applyStagedCodexFingerprintHeaders）使用，保证 turn_id 等随机字段一致。
+// 必须先于 applyStagedCodexFingerprintClientMetadata 调用，否则拿到的永远是 nil。
+func stageWSFingerprintIDs(c *gin.Context, account *Account, reqBody map[string]any) {
+	if reqBody == nil {
+		stageWSFingerprintIDsRaw(c, account, nil)
+		return
+	}
+	body, err := json.Marshal(reqBody)
+	if err != nil {
+		stageCodexFingerprintIDs(c, nil)
+		return
+	}
+	stageWSFingerprintIDsRaw(c, account, body)
+}
+
+// stageWSFingerprintIDsRaw 是 stageWSFingerprintIDs 的字节版，供已经持有归一化
+// 请求帧（ingress 的 payloadRaw）的调用方使用，避免多余的 JSON 往返。
+func stageWSFingerprintIDsRaw(c *gin.Context, account *Account, body []byte) {
+	if c == nil || account == nil || !account.UsesOpenAICodexProtocol() ||
+		account.GetCodexFingerprintMode() == codexFingerprintOff {
+		stageCodexFingerprintIDs(c, nil)
+		return
+	}
+	var clientHeaders http.Header
+	if c.Request != nil {
+		clientHeaders = c.Request.Header
+	}
+	stageCodexFingerprintIDs(c, resolveCodexFingerprintIDsFromGin(c, account, clientHeaders, body))
 }
 
 func (s *OpenAIGatewayService) buildOpenAIWSCreatePayload(reqBody map[string]any, account *Account) map[string]any {
@@ -262,29 +311,30 @@ func (s *OpenAIGatewayService) buildOpenAIWSCreatePayload(reqBody map[string]any
 }
 
 func setOpenAIWSTurnMetadata(payload map[string]any, turnMetadata string) {
-	if len(payload) == 0 {
-		return
-	}
-	metadata := strings.TrimSpace(turnMetadata)
-	if metadata == "" {
+	setOpenAIWSClientMetadataField(payload, openAIWSTurnMetadataHeader, strings.TrimSpace(turnMetadata))
+}
+
+func setOpenAIWSClientMetadataField(payload map[string]any, key, value string) {
+	if len(payload) == 0 || value == "" {
 		return
 	}
 
 	switch existing := payload["client_metadata"].(type) {
 	case map[string]any:
-		existing[openAIWSTurnMetadataHeader] = metadata
+		if existing == nil {
+			existing = make(map[string]any, 1)
+		}
+		existing[key] = value
 		payload["client_metadata"] = existing
 	case map[string]string:
 		next := make(map[string]any, len(existing)+1)
 		for k, v := range existing {
 			next[k] = v
 		}
-		next[openAIWSTurnMetadataHeader] = metadata
+		next[key] = value
 		payload["client_metadata"] = next
 	default:
-		payload["client_metadata"] = map[string]any{
-			openAIWSTurnMetadataHeader: metadata,
-		}
+		payload["client_metadata"] = map[string]any{key: value}
 	}
 }
 
@@ -376,6 +426,20 @@ func (s *OpenAIGatewayService) openAIWSStoreDisabledConnMode() string {
 	default:
 		return openAIWSStoreDisabledConnModeStrict
 	}
+}
+
+// shouldForceNewConnForAccount 决定本次 turn 是否强制新建上游连接。
+//
+// strict 模式的「store=false 首帧必新建」是为了在共享连接上保证会话隔离。
+// 指纹收敛后握手身份已经是账号级/桶级的：连接池按身份分桶，复用只发生在同一个
+// mock 会话内，隔离仍由池键保证。因此收敛账号可以复用空闲连接，上游看到的是
+// 「每个 mock 会话少量连接」，而不是「每段对话一条新连接」。
+func shouldForceNewConnForAccount(mode, lastFailureReason string, storeDisabled bool, previousResponseID, sessionHash, preferredConnID string, account *Account) bool {
+	if !shouldForceNewConnOnStoreDisabled(mode, lastFailureReason) ||
+		!storeDisabled || previousResponseID != "" || sessionHash == "" || preferredConnID != "" {
+		return false
+	}
+	return account.GetCodexFingerprintMode() == codexFingerprintOff
 }
 
 func shouldForceNewConnOnStoreDisabled(mode, lastFailureReason string) bool {

@@ -843,7 +843,7 @@ func (r *proxyRepository) sweepOneExpiredProxyOnExec(ctx context.Context, exec s
 					ELSE extra
 				END,
 				updated_at=NOW()
-			WHERE proxy_id=$1 AND deleted_at IS NULL
+			WHERE proxy_id=$1 AND deleted_at IS NULL AND NOT (extra ? 'credential_owner_account_id')
 			RETURNING id`, proxyID)
 	} else {
 		rows, err = exec.QueryContext(ctx, `
@@ -854,7 +854,7 @@ func (r *proxyRepository) sweepOneExpiredProxyOnExec(ctx context.Context, exec s
 					ELSE extra
 				END,
 				updated_at=NOW()
-			WHERE proxy_id=$1 AND deleted_at IS NULL
+			WHERE proxy_id=$1 AND deleted_at IS NULL AND NOT (extra ? 'credential_owner_account_id')
 			RETURNING id`, proxyID, *target)
 	}
 	if err != nil {

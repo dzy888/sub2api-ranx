@@ -3,10 +3,12 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -75,6 +77,8 @@ func TestGetCodexFingerprintMode(t *testing.T) {
 		{"device", newTestOAuthAccount(1, map[string]any{codexFingerprintModeExtraKey: "device"}), codexFingerprintDevice},
 		{"session", newTestOAuthAccount(1, map[string]any{codexFingerprintModeExtraKey: "session"}), codexFingerprintSession},
 		{"full", newTestOAuthAccount(1, map[string]any{codexFingerprintModeExtraKey: "full"}), codexFingerprintFull},
+		{"mock", newTestOAuthAccount(1, map[string]any{codexFingerprintModeExtraKey: "mock"}), codexFingerprintMock},
+		{"legacy subagent maps to mock", newTestOAuthAccount(1, map[string]any{codexFingerprintModeExtraKey: "subagent"}), codexFingerprintMock},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -611,7 +615,9 @@ func TestApplyCodexFingerprintPromptCacheKey_MapRawEquivalence(t *testing.T) {
 			rawCM, _ := rawBody["client_metadata"].(map[string]any)
 			require.Equal(t, ids.sessionID, mapCM["session_id"])
 			require.Equal(t, mapCM["session_id"], rawCM["session_id"])
-			require.Equal(t, "keep", rawCM["trace"])
+			// 收敛模式按 Codex 官方键集合重建 client_metadata，客户端自定义键被洗掉。
+			require.NotContains(t, rawCM, "trace")
+			require.NotContains(t, mapCM, "trace")
 		})
 	}
 
@@ -649,10 +655,11 @@ func TestApplyCodexFingerprintPromptCacheKey_Negatives(t *testing.T) {
 		wantRawString string
 	}{
 		{
-			name:       "missing key is not injected",
-			body:       []byte(`{"client_metadata":{"session_id":"body-session"}}`),
-			ids:        sessionIDs,
-			wantExists: false,
+			name:         "missing key is injected as the session namespace",
+			body:         []byte(`{"client_metadata":{"session_id":"body-session"}}`),
+			ids:          sessionIDs,
+			wantExists:   true,
+			wantCacheKey: sessionIDs.sessionID,
 		},
 		{
 			name:         "empty key preserved",
@@ -913,7 +920,10 @@ func TestBuildUpstreamRequestOpenAIPassthrough_OffModeKeepsIsolatedSession(t *te
 
 	assert.NotEmpty(t, req.Header.Get("session_id"))
 	assert.NotEqual(t, resolveConvergedSessionID(testCodexFingerprintSeed), req.Header.Get("session_id"), "off 模式不得收敛 session_id")
-	assert.Empty(t, req.Header.Get("x-codex-window-id"))
+	// The envelope always emits a window-id, but it must derive from the
+	// non-converged thread rather than the account-level converged session.
+	assert.NotEqual(t, resolveConvergedSessionID(testCodexFingerprintSeed)+":0", req.Header.Get("x-codex-window-id"))
+	assert.Equal(t, req.Header.Get("thread-id")+":0", req.Header.Get("x-codex-window-id"))
 }
 
 func TestApplyCodexFingerprintClientMetadataRaw_NonObjectBodyUntouched(t *testing.T) {
@@ -927,4 +937,373 @@ func TestApplyCodexFingerprintClientMetadataRaw_NonObjectBodyUntouched(t *testin
 		assert.False(t, changed, "非 JSON 对象 body 不应被改写: %s", body)
 		assert.Equal(t, []byte(body), out)
 	}
+}
+
+// --- mock 模式：把客户端流量 mock 成固定数量的普通会话，不模拟子代理 ---
+
+func TestResolveCodexFingerprintIDs_MockMode(t *testing.T) {
+	// 旧值 subagent 仍可用，语义已改为普通 mock 会话。
+	account := newTestOAuthAccount(1, map[string]any{codexFingerprintModeExtraKey: "subagent"})
+	require.Equal(t, codexFingerprintMock, account.GetCodexFingerprintMode())
+	_, ok := codexFingerprintSeed(account.Extra)
+	require.True(t, ok)
+
+	headers := func(session string) http.Header {
+		h := http.Header{}
+		if session != "" {
+			h.Set("session-id", session)
+		}
+		return h
+	}
+
+	// 同一客户端会话 → 同一会话；每个 turn 都是该会话的 root 线程。
+	// 依据 codex-rs session/session.rs:1007 与 responses_metadata.rs:485。
+	a := resolveCodexFingerprintIDsFromRequest(account, headers("cli-1"))
+	b := resolveCodexFingerprintIDsFromRequest(account, headers("cli-1"))
+	require.NotNil(t, a)
+	require.True(t, a.isRootTurn)
+	require.Equal(t, a.sessionID, a.threadID, "root 线程的 thread_id 等于 session_id")
+	require.Empty(t, a.parentThreadID, "mock 模式下没有父线程")
+	require.Equal(t, openAICodexThreadSourceUser, a.threadSource, "mock turn 一律是 user 来源")
+	require.Equal(t, a.sessionID, b.sessionID, "同一客户端会话复用同一 session")
+	require.NotEqual(t, a.turnID, b.turnID, "每个 turn 必须有自己的 turn_id")
+
+	// 不同客户端会话 → 各自独立的 session，但形状相同。
+	c := resolveCodexFingerprintIDsFromRequest(account, headers("cli-2"))
+	require.NotEqual(t, a.sessionID, c.sessionID, "不同客户端会话是不同的上游会话")
+	require.True(t, c.isRootTurn)
+	require.Equal(t, c.sessionID, c.threadID)
+
+	// 无身份请求全部落在同一兜底会话的同一条 root 线程上，不再轮转子线程。
+	seenThreads := map[string]bool{}
+	seenSessions := map[string]bool{}
+	for i := 0; i < 40; i++ {
+		ids := resolveCodexFingerprintIDsFromRequest(account, headers(""))
+		require.True(t, ids.isRootTurn)
+		require.Equal(t, ids.sessionID, ids.threadID)
+		seenThreads[ids.threadID] = true
+		seenSessions[ids.sessionID] = true
+	}
+	require.Len(t, seenSessions, 1, "无身份并发仍属同一条兜底会话")
+	require.Len(t, seenThreads, 1, "mock 模式下每条会话只有一条 root 线程")
+}
+
+func TestApplyCodexFingerprintHeaders_MockMode(t *testing.T) {
+	account := newTestOAuthAccount(1, map[string]any{codexFingerprintModeExtraKey: "subagent"})
+	h := http.Header{}
+	h.Set("x-codex-turn-metadata", `{"installation_id":"x","session_id":"x","thread_id":"x","turn_id":"x","window_id":"x:0","sandbox":"seatbelt","parent_thread_id":"stale","subagent_kind":"thread_spawn"}`)
+	// 上游可能残留上一账号的子代理头，必须被清掉。
+	h.Set(openAICodexSubagentHeader, openAICodexSubagentThreadSpawnValue)
+	h.Set(openAICodexParentThreadIDHeader, "other-parent")
+
+	ids := resolveCodexFingerprintIDs(account, "cli-1", codexFingerprintMock)
+	require.NotNil(t, ids)
+	applyCodexFingerprintHeaders(h, ids)
+
+	assert.Equal(t, ids.sessionID, h.Get("session-id"))
+	assert.Equal(t, ids.sessionID, h.Get("session_id"))
+	assert.Equal(t, ids.sessionID, h.Get("thread-id"))
+	assert.Equal(t, ids.sessionID, h.Get("x-client-request-id"))
+	assert.Equal(t, ids.sessionID+":0", h.Get("x-codex-window-id"))
+	assert.Empty(t, h.Get(openAICodexSubagentHeader), "mock turn 不带 x-openai-subagent")
+	assert.Empty(t, h.Get(openAICodexParentThreadIDHeader), "mock turn 没有父线程")
+
+	metadata := h.Get("x-codex-turn-metadata")
+	assert.Contains(t, metadata, `"thread_source":"user"`)
+	assert.NotContains(t, metadata, `"subagent_kind"`)
+	assert.NotContains(t, metadata, `"parent_thread_id"`)
+	assert.Contains(t, metadata, `"sandbox_mode":"workspace-write"`)
+	assert.NotContains(t, metadata, `"parent_thread_id"`)
+	assert.NotContains(t, metadata, `"subagent_kind"`)
+
+	// sandbox 是平台字段，按账号设备 OS 覆盖，客户端在别 OS 上带来的值不留。
+	profile, ok := resolveCodexDeviceProfile(account)
+	require.True(t, ok)
+	wantSandbox := "seccomp"
+	switch profile.os {
+	case "Mac OS X":
+		wantSandbox = "seatbelt"
+	case "Windows":
+		wantSandbox = "windows_sandbox"
+	}
+	assert.Contains(t, metadata, `"sandbox":"`+wantSandbox+`"`, "客户端值应被账号设备覆盖")
+
+	// 客户端没带 sandbox 时同样补齐同一个值。
+	bare := http.Header{}
+	applyCodexFingerprintHeaders(bare, ids)
+	assert.Contains(t, bare.Get("x-codex-turn-metadata"), `"sandbox":"`+wantSandbox+`"`)
+}
+
+func TestApplyCodexFingerprintClientMetadata_MockMode(t *testing.T) {
+	account := newTestOAuthAccount(1, map[string]any{codexFingerprintModeExtraKey: "subagent"})
+	ids := resolveCodexFingerprintIDs(account, "cli-1", codexFingerprintMock)
+	require.NotNil(t, ids)
+
+	body := map[string]any{
+		"client_metadata": map[string]any{
+			"session_id":                    "client-session",
+			"x-openai-subagent":             "collab_spawn",
+			"x-codex-parent-thread-id":      "stale-parent",
+			"ws_request_header_traceparent": "00-abc-def-01",
+			"x-codex-turn-metadata":         `{"installation_id":"old","thread_source":"user","parent_thread_id":"p","subagent_kind":"thread_spawn"}`,
+		},
+	}
+	require.True(t, applyCodexFingerprintClientMetadata(body, ids))
+	metadata := body["client_metadata"].(map[string]any)
+	assert.Equal(t, ids.sessionID, metadata["session_id"])
+	assert.Equal(t, ids.threadID, metadata["thread_id"])
+	assert.NotContains(t, metadata, openAICodexSubagentHeader)
+	assert.NotContains(t, metadata, openAICodexParentThreadIDHeader)
+	assert.Equal(t, "00-abc-def-01", metadata["ws_request_header_traceparent"], "W3C 追踪上下文应保留")
+	embedded := metadata["x-codex-turn-metadata"].(string)
+	assert.Contains(t, embedded, `"thread_source":"user"`)
+	assert.NotContains(t, embedded, `"subagent_kind"`)
+	assert.NotContains(t, embedded, `"parent_thread_id"`)
+}
+
+// 没有 session 头的 SDK 请求必须按内容分流到不同会话，否则无会话数配置时全部
+// 并发会挤进同一个上游 session，直接撞单会话路由配额（route_rate_limit_exceeded）。
+func TestResolveCodexFingerprintIDs_MockModeContentFanout(t *testing.T) {
+	account := newTestOAuthAccount(1, map[string]any{codexFingerprintModeExtraKey: "subagent"})
+	headers := func() http.Header { return http.Header{} }
+	body := func(first string) []byte {
+		return []byte(`{"model":"gpt-5.6-sol","input":[{"role":"user","content":"` + first + `"}]}`)
+	}
+
+	a := resolveCodexFingerprintIDsFromRequestWithBody(account, headers(), body("alpha"))
+	b := resolveCodexFingerprintIDsFromRequestWithBody(account, headers(), body("beta"))
+	require.NotNil(t, a)
+	require.NotNil(t, b)
+	require.NotEqual(t, a.sessionID, b.sessionID, "不同对话必须落到不同上游会话")
+	require.True(t, a.isRootTurn, "mock 模式下没有子线程概念")
+
+	a2 := resolveCodexFingerprintIDsFromRequestWithBody(account, headers(), body("alpha"))
+	require.Equal(t, a.sessionID, a2.sessionID, "同一对话后续 turn 必须复用同一会话")
+	require.NotEqual(t, a.turnID, a2.turnID, "每个 turn 仍有独立 turn_id")
+
+	withHeader := http.Header{}
+	withHeader.Set("session-id", "cli-1")
+	h := resolveCodexFingerprintIDsFromRequestWithBody(account, withHeader, body("alpha"))
+	require.NotNil(t, h)
+	require.True(t, h.isRootTurn)
+	require.Equal(t, h.sessionID, h.threadID)
+	require.NotEqual(t, a.sessionID, h.sessionID)
+}
+
+// 线程不能跨会话：thread_id 永远等于所属 session，window_id 用同一个 thread 段。
+func TestResolveCodexFingerprintIDs_MockThreadStaysInsideSession(t *testing.T) {
+	account := newTestOAuthAccount(1, map[string]any{codexFingerprintModeExtraKey: "subagent"})
+	headers := func() http.Header { return http.Header{} }
+	body := func(first string) []byte {
+		return []byte(`{"model":"gpt-5.6-sol","input":[{"role":"user","content":"` + first + `"}]}`)
+	}
+
+	threadOwner := map[string]string{}
+	threadsPerSession := map[string]map[string]bool{}
+	for _, conv := range []string{"alpha", "beta", "gamma", "delta"} {
+		for i := 0; i < 20; i++ {
+			ids := resolveCodexFingerprintIDsFromRequestWithBody(account, headers(), body(conv))
+			require.NotNil(t, ids)
+			require.Equal(t, ids.sessionID, ids.threadID)
+			if prev, ok := threadOwner[ids.threadID]; ok {
+				require.Equal(t, prev, ids.sessionID, "thread 跨会话已被破坏")
+			}
+			threadOwner[ids.threadID] = ids.sessionID
+			if threadsPerSession[ids.sessionID] == nil {
+				threadsPerSession[ids.sessionID] = map[string]bool{}
+			}
+			threadsPerSession[ids.sessionID][ids.threadID] = true
+		}
+	}
+
+	require.Len(t, threadsPerSession, 4, "四段不同对话必须是四个上游会话")
+	for sid, threads := range threadsPerSession {
+		require.Len(t, threads, 1, "会话 %s 只应有一条 root 线程", sid)
+	}
+}
+
+func TestCodexFingerprintSessionPoolCapsUpstreamSessions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	account := newTestOAuthAccount(4300, map[string]any{
+		codexFingerprintModeExtraKey: string(codexFingerprintMock),
+		OpenAISessionSlotCountKey:    4,
+	})
+	sessions := map[string]map[string]struct{}{}
+	for i := 0; i < 200; i++ {
+		clientSession := fmt.Sprintf("client-%d", i)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		StageOpenAIUpstreamSessionPool(c, fmt.Sprintf("%016x", xxhash.Sum64String(clientSession)))
+		headers := http.Header{}
+		headers.Set("session-id", clientSession)
+		ids := resolveCodexFingerprintIDsFromGin(c, account, headers, nil)
+		require.NotNil(t, ids)
+		require.True(t, ids.isRootTurn)
+		require.Equal(t, ids.sessionID, ids.threadID, "mock turn 的线程就是它所属的会话")
+		require.Empty(t, ids.parentThreadID)
+		require.Equal(t, openAICodexThreadSourceUser, ids.threadSource)
+		if sessions[ids.sessionID] == nil {
+			sessions[ids.sessionID] = map[string]struct{}{}
+		}
+		sessions[ids.sessionID][ids.threadID] = struct{}{}
+	}
+	require.Len(t, sessions, 4, "配置 4 个并发会话后上游只能看到 4 个 session")
+	for sid, threads := range sessions {
+		require.Len(t, threads, 1, "会话 %s 只应有一条线程", sid)
+	}
+}
+
+func TestOpenAIUpstreamSessionScopeMatchesPoolSlot(t *testing.T) {
+	account := newTestOAuthAccount(4301, map[string]any{
+		codexFingerprintModeExtraKey: string(codexFingerprintMock),
+		OpenAISessionSlotCountKey:    5,
+	})
+	for i := 0; i < 50; i++ {
+		hash := fmt.Sprintf("%016x", xxhash.Sum64String(fmt.Sprintf("scope-%d", i)))
+		scope := OpenAIUpstreamSessionScope(account, hash)
+		require.NotEqual(t, hash, scope, "配置会话数后闸门 scope 必须换成池桶")
+		value, ok := parseOpenAISessionHash(hash)
+		require.True(t, ok)
+		slot, placed := resolveOpenAIUpstreamSessionPoolSlot(account, &openAIUpstreamSessionPool{hash: value})
+		require.True(t, placed)
+		require.Equal(t, fmt.Sprintf("pool:%d", slot), scope, "闸门桶必须与出站会话桶一致")
+	}
+}
+
+func TestOpenAIUpstreamSessionScopeWithoutSlotsIsIdentity(t *testing.T) {
+	account := newTestOAuthAccount(4302, map[string]any{codexFingerprintModeExtraKey: string(codexFingerprintMock)})
+	require.Equal(t, "abc", OpenAIUpstreamSessionScope(account, "abc"))
+	require.Equal(t, "abc", OpenAIUpstreamSessionScope(nil, "abc"))
+	require.Equal(t, "", OpenAIUpstreamSessionScope(nil, ""))
+
+	// 非 mock 模式即使配置了会话数也不分桶：出站 session 仍是客户端自己的。
+	device := newTestOAuthAccount(4303, map[string]any{
+		codexFingerprintModeExtraKey: string(codexFingerprintDevice),
+		OpenAISessionSlotCountKey:    4,
+	})
+	require.Equal(t, "abc", OpenAIUpstreamSessionScope(device, "abc"))
+}
+
+func TestMockEnvelopeCarriesWindowNumberAndRequestKind(t *testing.T) {
+	account := newTestOAuthAccount(1, map[string]any{codexFingerprintModeExtraKey: "subagent"})
+	ids := resolveCodexFingerprintIDsFromRequestWithBody(account, http.Header{},
+		[]byte(`{"previous_response_id":"resp_1"}`))
+	require.NotNil(t, ids)
+	require.EqualValues(t, 1, ids.windowNumber)
+	require.Equal(t, ids.threadID+":1", ids.windowID)
+
+	h := http.Header{}
+	applyCodexFingerprintHeaders(h, ids)
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(h.Get("x-codex-turn-metadata")), &parsed))
+	require.Equal(t, openAICodexRequestKindTurn, parsed["request_kind"])
+	require.EqualValues(t, 1, parsed["window_number"])
+	require.Equal(t, ids.windowID, parsed["window_id"])
+}
+
+func TestConvergedProbeSessionIDStaysInsidePool(t *testing.T) {
+	account := newTestOAuthAccount(4400, map[string]any{
+		codexFingerprintModeExtraKey: "mock",
+		OpenAISessionSlotCountKey:    4,
+	})
+	first := convergedProbeSessionID(account)
+	require.NotEmpty(t, first)
+	require.Equal(t, first, convergedProbeSessionID(account), "探针会话必须稳定")
+	// 必须落在配置的会话桶里，而不是新造一个会话。
+	slot := xxhash.Sum64String(fmt.Sprintf("probe:%d", account.ID)) % 4
+	require.Equal(t, resolveConvergedPoolSessionID(testCodexFingerprintSeed, slot), first)
+	// 不同账号落到各自种子的会话。
+	other := newTestOAuthAccount(4401, map[string]any{
+		codexFingerprintModeExtraKey: "mock",
+		OpenAISessionSlotCountKey:    4,
+	})
+	require.NotEqual(t, first, convergedProbeSessionID(other))
+
+	// 未配置会话数时仍给一个稳定会话，但按账号种子派生。
+	noSlots := newTestOAuthAccount(4402, map[string]any{codexFingerprintModeExtraKey: "mock"})
+	stable := convergedProbeSessionID(noSlots)
+	require.NotEmpty(t, stable)
+	require.Equal(t, stable, convergedProbeSessionID(noSlots))
+
+	// 未开收敛时保持原有随机 session。
+	require.Empty(t, convergedProbeSessionID(newTestOAuthAccount(4403, nil)))
+	require.Empty(t, convergedProbeSessionID(nil))
+}
+
+func TestOpenAIWSConnScopeFollowsOutboundBucket(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	account := newTestOAuthAccount(4500, map[string]any{
+		codexFingerprintModeExtraKey: string(codexFingerprintMock),
+		OpenAISessionSlotCountKey:    4,
+	})
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	hash := fmt.Sprintf("%016x", xxhash.Sum64String("conversation-a"))
+	StageOpenAIUpstreamSessionPool(c, hash)
+
+	scope := openAIWSConnScope(c, account, "thread-scope")
+	value, ok := parseOpenAISessionHash(hash)
+	require.True(t, ok)
+	slot, placed := resolveOpenAIUpstreamSessionPoolSlot(account, &openAIUpstreamSessionPool{hash: value})
+	require.True(t, placed)
+	require.Equal(t, fmt.Sprintf("pool:%d", slot), scope, "连接粘性必须跟出站会话同一个桶")
+	require.Equal(t, scope, OpenAIUpstreamSessionScope(account, hash))
+
+	// 非收敛模式保留客户端执行作用域。
+	plain := &Account{ID: 4501, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: map[string]any{
+		codexFingerprintModeExtraKey: "session", OpenAISessionSlotCountKey: 4,
+	}}
+	require.Equal(t, "thread-scope", openAIWSConnScope(c, plain, "thread-scope"))
+	// 未暂存会话池时回退。
+	empty, _ := gin.CreateTestContext(httptest.NewRecorder())
+	require.Equal(t, "thread-scope", openAIWSConnScope(empty, account, "thread-scope"))
+}
+
+func TestMockFingerprintPrunesClientRequestFields(t *testing.T) {
+	account := newTestOAuthAccount(4600, map[string]any{codexFingerprintModeExtraKey: "mock"})
+	ids := resolveCodexFingerprintIDs(account, "conversation-a", codexFingerprintMock)
+	require.NotNil(t, ids)
+
+	body := map[string]any{
+		"model":                "gpt-5.4",
+		"input":                []any{},
+		"stream":               true,
+		"client_metadata":      map[string]any{"session_id": "s"},
+		"previous_response_id": "resp_1",
+		"cursor_version":       "0.48.0",
+		"agent":                "cursor",
+		"traceparent":          "00-abc-def-01",
+		"messages":             []any{},
+	}
+	require.True(t, applyCodexFingerprintClientMetadata(body, ids))
+	for _, kept := range []string{"model", "input", "stream", "client_metadata", "previous_response_id", "messages"} {
+		require.Contains(t, body, kept)
+	}
+	for _, dropped := range []string{"cursor_version", "agent", "traceparent"} {
+		require.NotContains(t, body, dropped, "第三方 agent 字段必须洗掉: %s", dropped)
+	}
+
+	// 非 mock 模式保持原有字段集合（只改 client_metadata）。
+	device := newTestOAuthAccount(4601, map[string]any{codexFingerprintModeExtraKey: "device"})
+	deviceIDs := resolveCodexFingerprintIDs(device, "conversation-a", codexFingerprintDevice)
+	require.NotNil(t, deviceIDs)
+	deviceBody := map[string]any{"model": "gpt-5.4", "cursor_version": "0.48.0"}
+	applyCodexFingerprintClientMetadata(deviceBody, deviceIDs)
+	require.Contains(t, deviceBody, "cursor_version")
+}
+
+func TestMockFingerprintRawPruneMatchesMap(t *testing.T) {
+	account := newTestOAuthAccount(4602, map[string]any{codexFingerprintModeExtraKey: "mock"})
+	ids := resolveCodexFingerprintIDs(account, "conversation-a", codexFingerprintMock)
+	require.NotNil(t, ids)
+	body := []byte(`{"model":"gpt-5.4","stream":true,"input":[],"agent":"cursor","x_trace":"1"}`)
+	out, changed, err := applyCodexFingerprintClientMetadataRaw(body, ids)
+	require.NoError(t, err)
+	require.True(t, changed)
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(out, &decoded))
+	require.Equal(t, "gpt-5.4", decoded["model"])
+	require.NotContains(t, decoded, "agent")
+	require.NotContains(t, decoded, "x_trace")
+	metadata := decoded["client_metadata"].(map[string]any)
+	require.Equal(t, ids.sessionID, metadata["session_id"])
+	require.Equal(t, ids.sessionID, decoded["prompt_cache_key"])
 }

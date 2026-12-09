@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -469,10 +470,18 @@ func TestOpenAIGatewayService_BuildOpenAIWSHeadersDeviceModePreservesNamespacedC
 	require.NoError(t, err)
 	require.Equal(t, ids.installationID, headers.Get("x-codex-installation-id"))
 	require.NotEqual(t, "client-installation", headers.Get("x-codex-installation-id"))
-	require.Equal(t, scopeCodexAccountIdentityValue(account, 0, "window", "client-window"), headers.Get("x-codex-window-id"))
-	require.Equal(t, scopeCodexAccountIdentityValue(account, 0, "session", "client-session"), headers.Get("session-id"))
+	// The envelope derives the window from the (already account-scoped) thread
+	// so header, turn metadata and window agree; the thread itself remains the
+	// account-scoped value.
+	require.Equal(t, headers.Get("thread-id")+":0", headers.Get("x-codex-window-id"))
+	// Both spellings must carry the same scoped session: the builder writes the
+	// underscore header, and the envelope aligns the hyphen form to it.
+	require.NotEqual(t, "client-session", headers.Get("session_id"))
+	require.Equal(t, headers.Get("session_id"), headers.Get("session-id"))
 	require.Equal(t, scopeCodexAccountIdentityValue(account, 0, "thread", "client-thread"), headers.Get("thread-id"))
-	require.Equal(t, scopeCodexAccountIdentityValue(account, 0, "request", "client-request"), headers.Get("x-client-request-id"))
+	// x-client-request-id is Codex's projection of the thread id; the envelope
+	// aligns it so header and turn metadata never disagree.
+	require.Equal(t, headers.Get("thread-id"), headers.Get("x-client-request-id"))
 }
 
 func TestLogOpenAIWSBindResponseAccountWarn(t *testing.T) {
@@ -809,7 +818,10 @@ func TestOpenAIGatewayService_Forward_WSv2_OAuthStoreFalseByDefault(t *testing.T
 	// OAuth 账号的 session_id/conversation_id 应同时按 API key 和上游账号隔离，
 	// 测试中未设置 api_key 到 context，apiKeyID=0。
 	require.Equal(t, isolateOpenAIUpstreamSessionID(0, account, "sess-oauth-1"), captureDialer.lastHeaders.Get("session_id"))
-	require.Equal(t, isolateOpenAIUpstreamSessionID(0, account, "conv-oauth-1"), captureDialer.lastHeaders.Get("conversation_id"))
+	// Codex clients do not send conversation_id; the envelope keeps thread-id in
+	// step with session-id instead.
+	require.Empty(t, captureDialer.lastHeaders.Get("conversation_id"))
+	require.Equal(t, captureDialer.lastHeaders.Get("session_id"), captureDialer.lastHeaders.Get("thread-id"))
 }
 
 func TestOpenAIGatewayService_Forward_WSv2_OAuthSanitizesInvalidNativeToolItemID(t *testing.T) {
@@ -1321,7 +1333,7 @@ func TestOpenAIGatewayService_Forward_WSv1_Unsupported(t *testing.T) {
 	require.Nil(t, upstream.lastReq, "WSv1 不支持时不应触发 HTTP 上游请求")
 }
 
-func TestOpenAIGatewayService_Forward_WSv2_TurnStateAndMetadataReplayOnReconnect(t *testing.T) {
+func TestOpenAIGatewayService_Forward_WSv2_DoesNotReplayHandshakeTurnStateOnReconnect(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	var connIndex atomic.Int64
@@ -1413,13 +1425,14 @@ func TestOpenAIGatewayService_Forward_WSv2_TurnStateAndMetadataReplayOnReconnect
 	require.NoError(t, err)
 	require.NotNil(t, result1)
 
-	// 会话级状态按执行作用域取键（显式 session_id 也在其中），不再是原会话哈希。
+	require.Equal(t, "turn_state_first", rec1.Header().Get(openAIWSTurnStateHeader))
 	sessionHash, _ := resolveOpenAIWSExecutionScope(c1, reqBody, getAPIKeyIDFromContext(c1))
 	require.NotEmpty(t, sessionHash)
 	store := svc.getOpenAIWSStateStore()
-	turnState, ok := store.GetSessionTurnState(0, sessionHash)
-	require.True(t, ok)
-	require.Equal(t, "turn_state_first", turnState)
+	_, ok := store.GetSessionTurnStateForAccount(0, account.ID, sessionHash)
+	require.False(t, ok)
+	// Even a legacy entry under the exact scope must not be used on reconnect.
+	store.BindSessionTurnStateForAccount(0, account.ID, sessionHash, "stale-turn-state", time.Hour)
 
 	// 主动淘汰连接，模拟下一次请求发生重连。
 	connID, hasConn := store.GetResponseConn(result1.RequestID)
@@ -1439,7 +1452,9 @@ func TestOpenAIGatewayService_Forward_WSv2_TurnStateAndMetadataReplayOnReconnect
 	secondHandshakeHeaders := <-headersCh
 	require.Equal(t, "turn_meta_1", firstHandshakeHeaders.Get("X-Codex-Turn-Metadata"))
 	require.Equal(t, "turn_meta_2", secondHandshakeHeaders.Get("X-Codex-Turn-Metadata"))
-	require.Equal(t, "turn_state_first", secondHandshakeHeaders.Get("X-Codex-Turn-State"))
+	require.Empty(t, firstHandshakeHeaders.Get(openAIWSTurnStateHeader))
+	require.Empty(t, secondHandshakeHeaders.Get(openAIWSTurnStateHeader))
+	require.Empty(t, rec2.Header().Get(openAIWSTurnStateHeader))
 }
 
 func TestOpenAIGatewayService_Forward_WSv2_GeneratePrewarm(t *testing.T) {
@@ -1950,6 +1965,7 @@ func (d *openAIWSCaptureDialer) Dial(
 	wsURL string,
 	headers http.Header,
 	proxyURL string,
+	_ *tlsfingerprint.Profile,
 ) (openAIWSClientConn, int, http.Header, error) {
 	_ = ctx
 	_ = wsURL

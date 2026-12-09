@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -117,6 +118,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 		account = view
 	}
+	ctx = withOpenAIRequestProxySession(ctx, c, account, body)
 	snapshot := openAIAgentRecoveryFromContext(ctx)
 	frozen, _ := ctx.Value(deepSeekFrozenCatalogKey{}).(bool)
 	protected := account.Platform != PlatformDeepseek && snapshot.preservesHistory()
@@ -854,12 +856,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		stageCodexFingerprintIDs(c, nil)
 		// 指纹收敛：一次性解析收敛 ID，请求体和出站头共享同一份 IDs（保证 turn_id 等随机字段一致）。
 		// fingerprintIDs 在此处解析，后续 buildUpstreamRequest 中使用同一份。
-		if !isCompactRequest && !harvestPins {
+		//
+		// compact 的体侧同样要收敛：它和普通 turn 一样属于上游可见的会话，只在
+		// 头部收敛会让体里的 session 与头自相矛盾。
+		if !harvestPins {
 			var clientHeaders http.Header
 			if c != nil && c.Request != nil {
 				clientHeaders = c.Request.Header
 			}
-			fpIDs := resolveCodexFingerprintIDsFromRequest(account, clientHeaders)
+			fpIDs := resolveCodexFingerprintIDsFromGin(c, account, clientHeaders, body)
 			if fpIDs != nil {
 				if applyCodexFingerprintClientMetadata(decoded, fpIDs) {
 					markDecodedModified()
@@ -1906,6 +1911,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
 				s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
 			}
+			// 官方 Codex 将 turn state 保存在 ModelClientSession 的当前 turn 内；
+			// HTTP 网关只透传响应头，不把它写入跨请求会话缓存。
 		} else if account.IsShadow() && account.ParentAccountID != nil {
 			notifyOpenAIAutoReset(*account.ParentAccountID)
 		}
@@ -2282,6 +2289,12 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 		apiKeyID := getAPIKeyIDFromContext(c)
 		harvestSession := s.harvestPinnedSessionForModel(ctx, account, extractOpenAICodexTicketModel(body))
 		sessionSeed := promptCacheKey
+		// 会话粘性与上游 prompt cache 都靠一个稳定的 session 命名空间。
+		// 客户端没声明任何身份时不能留空，否则每次请求各自命名空间、缓存必然不命中；
+		// 退化为按客户端声明的 session/thread 派生，仍无身份才用内容稳定前缀。
+		if sessionSeed == "" && harvestSession == "" && !isOpenAIResponsesCompactPath(c) {
+			sessionSeed = stableOpenAIUpstreamSessionSeed(c, body)
+		}
 		if recovery := openAIAgentRecoveryFromContext(ctx); recovery != nil && recovery.omittedHistory && sessionSeed == "" && !isOpenAIResponsesCompactPath(c) {
 			// An authorized readable rebuild needs a new upstream namespace even
 			// for header-only clients. Use the ORIGINAL client identity, never an
@@ -2339,6 +2352,13 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	// 客户端自报身份不参与构造，浏览器型 UA 也因此不会再到达上游（原浏览器 UA 兜底已被吸收）。
 	if account.UsesOpenAICodexProtocol() {
 		enforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(account))
+		applyCodexAccountDeviceIdentity(req.Header, account)
+		// A real Codex client always carries the full, self-consistent session
+		// envelope. conversation_id is a ChatGPT-web marker, not Codex CLI.
+		applyCodexOutboundEnvelope(req.Header)
+		req.Header.Del("conversation_id")
+		// 官方 Codex 仅在当前 ModelClientSession/turn 内携带上游 turn state；
+		// 客户端显式提交的值已由原始请求头保留，此处不从跨请求缓存补注。
 	}
 
 	// Ensure required headers exist
@@ -2367,11 +2387,38 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 		s.requestTimezoneHeaders(ctx, account, c.Request.Header, req.Header)
 	}
 	s.pinBoundCodexTicketHarvestIdentity(req, account)
+	dropNonCodexConvergedHeaders(req.Header, account)
 
 	if err := applyMappedGPT55LiteCompatibility(req, account, body); err != nil {
 		return nil, err
 	}
+	s.debugLogGatewaySnapshot("UPSTREAM_FORWARD", req.Header, body, map[string]string{
+		"url":              req.URL.String(),
+		"account":          fmt.Sprintf("%d(%s)", account.ID, account.Name),
+		"stream":           strconv.FormatBool(isStream),
+		"codex_protocol":   strconv.FormatBool(account.UsesOpenAICodexProtocol()),
+		"prompt_cache_key": promptCacheKey,
+	})
 	return withDeepseekWireFiles(req, account, APIProtocolResponses, body), nil
+}
+
+// stableOpenAIUpstreamSessionSeed 为缺少显式会话身份的请求派生一个稳定种子。
+//
+// 上游的 prompt cache 与路由配额都按 session 归属：同一真实会话的连续请求必须
+// 落在同一命名空间，缓存才能命中。客户端常见行为是只给 thread/session 头而不给
+// prompt_cache_key，或者什么都不给；前者用声明身份，后者退回内容稳定前缀。
+func stableOpenAIUpstreamSessionSeed(c *gin.Context, body []byte) string {
+	if c != nil && c.Request != nil {
+		for _, header := range []string{"session-id", "session_id", "thread-id", "thread_id", "conversation_id"} {
+			if v := strings.TrimSpace(c.GetHeader(header)); v != "" {
+				return "client:" + v
+			}
+		}
+	}
+	if seed := deriveOpenAIAnchoredContentSessionSeed(body); seed != "" {
+		return "content:" + seed
+	}
+	return ""
 }
 
 // codexIdentityOverrideUA 返回账号级显式配置的出站 User-Agent，供强制统一身份时作为覆写来源。

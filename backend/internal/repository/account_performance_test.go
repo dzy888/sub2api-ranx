@@ -48,6 +48,10 @@ func TestAccountPerformanceQueryBoundsAndMissingSamples(t *testing.T) {
 	require.Contains(t, performanceMetricsSQL, "first_token_ms BETWEEN 0 AND duration_ms")
 	require.Contains(t, performanceMetricsSQL, "MIN(r.started_at)>=$2")
 	require.Contains(t, performanceMetricsSQL, "NULLIF(COUNT(*) FILTER(WHERE passed OR failed),0)")
+	// Billed-only window: SLA-excluded rows are dropped; cache rate is token-pooled
+	// to match the official cache-rate definition.
+	require.Contains(t, performanceMetricsSQL, "100.0*SUM(cache_read_tokens)")
+	require.Contains(t, performanceMetricsSQL, "NOT sla_excluded")
 }
 func TestAccountPerformanceEvaluateNoSamplesAndHeldLock(t *testing.T) {
 	for _, locked := range []bool{false, true} {

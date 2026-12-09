@@ -200,8 +200,8 @@ func readAIOpsAccounts(ctx context.Context, tx *sql.Tx, ids []int64) (map[int64]
 // API-key-scoped dedup key prevents retries/log duplication becoming fictitious sample size;
 // recovered failover rows, business rejections, 429/529 and client cancels are
 // deliberately excluded from automatic fault evidence.
-// A final failure wins over a conflicting completed usage trace for the same
-// request: partial billable output must not add a second, successful sample.
+// 同一请求的最终失败优先于计费用量，避免将部分输出计为成功样本。
+// 流式用量无法独立证明请求已完成，因此仅用非流式记录作为成功候选。
 var aiOpsEvidenceSQL = `WITH success_candidates AS (
  SELECT u.request_id,u.api_key_id,u.model,COALESCE(u.reasoning_effort,'') AS effort,
  CASE WHEN u.openai_ws_mode THEN 'ws' ELSE 'http' END AS protocol,
@@ -209,7 +209,7 @@ var aiOpsEvidenceSQL = `WITH success_candidates AS (
  CASE WHEN u.cache_read_tokens>0 THEN 'cached' ELSE 'uncached' END AS cache_bucket,
  CASE WHEN u.output_tokens<1000 THEN 'small' WHEN u.output_tokens<8000 THEN 'medium' ELSE 'large' END AS output_bucket
  FROM usage_logs u
- WHERE u.account_id=$1 AND u.created_at>=$2 AND u.created_at<$3 AND NOT u.stream
+ WHERE u.account_id=$1 AND u.created_at>=$2 AND u.created_at<$3 AND NOT u.stream AND NOT u.sla_excluded
  AND COALESCE(u.image_count,0)=0 AND COALESCE(u.image_output_tokens,0)=0 AND COALESCE(u.billing_mode,'token') NOT IN ('image','video')
 ), failures AS (
  SELECT DISTINCT ON (api_key_id,COALESCE(NULLIF(request_id,''),'error:'||id::text))
